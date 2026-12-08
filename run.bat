@@ -15,7 +15,9 @@ if not errorlevel 1 (
 
 rem The server is not up: show a splash window that closes itself once
 rem /health answers, so the boot is visible instead of a silent delay.
-start "" powershell -NoProfile -STA -WindowStyle Hidden -File "%~dp0splash.ps1"
+rem splash-hidden.vbs starts it with its console hidden from creation, so no
+rem cmd/PowerShell window flashes behind the splash.
+start "" wscript.exe "%~dp0splash-hidden.vbs"
 
 rem A second click while the first launch is still building must not start a
 rem second build/server. Wait for the server that is already starting.
@@ -36,6 +38,12 @@ if errorlevel 1 (
     start "" "http://127.0.0.1:8000"
     exit /b 0
 )
+
+rem We own the launch lock and /health is still not answering. A previous
+rem backend can be alive without listening (for example after a database lock)
+rem and will keep holding the database and backend.log. Clear it before the
+rem fresh instance starts.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0stop-server.ps1">>"%LOG%" 2>&1
 
 echo.>>"%LOG%"
 echo [%date% %time%] Building frontend...>>"%LOG%"
