@@ -92,3 +92,42 @@
 - [ ] Linux splash equivalent or drop splash on Linux (shell-friendly banner)
 - [ ] Test full campaign run + Stop + Kill Server on a Kali machine (or container) end to end
 - [ ] Validate config.py browser path fallback on Linux (~/.cache/ms-playwright vs BASE_DIR/ms-playwright)
+
+## Phase 11 - workspaces, multi-account and platform seam (done 2026-12-06)
+- [x] `workspaces`, `accounts`, `platform_targets`, `workspace_templates` and
+      `account_connection_state` tables with additive scope columns on every owned table.
+- [x] `scope.py` context: `X-Workspace-Id` / `X-Account-Id` headers or query params,
+      default account #1 for backward compatibility, and NULL legacy rows mapped to it.
+- [x] Products, groups, clients, caps, cursors, schedules, analytics, logs, runs/events,
+      live feed, market data and seed imports are isolated per account; cross-scope rows 404.
+- [x] Per-account WhatsApp browser profiles, claim, stop, QR and reset; concurrent accounts
+      with a warning threshold (`concurrent_wa_warning_threshold`, default 5, never blocking).
+- [x] Platform adapter seam (WhatsApp, Instagram, Facebook, LinkedIn, X) with a mock-first
+      DEMO path that runs offline and never launches a browser; OAuth Meta fails safely.
+- [x] Workspace/account switcher, Accounts page (create/switch/delete, targets, templates),
+      product platform field, and workspace-level product/campaign clone/templates.
+- [x] Offline coverage in `backend/tests/test_workspaces.py`; existing tests and the
+      frontend build stay green.
+
+## Phase 12 - canonical targets + PSE data move (done 2026-12-07)
+- [x] Canonical `targets`, `target_collections`, `target_collection_members`,
+      `campaign_targets` and `campaign_target_collections` tables with an idempotent
+      migration from the legacy group tables; legacy tables renamed `*_legacy`.
+- [x] Read-compatible views (`groups`, `platform_targets`, `group_batches`,
+      `group_batch_members`, `campaign_group_batches`) keep old links and history valid.
+- [x] `/targets` and `/target-collections` CRUD; legacy `/groups`, `/group-batches`
+      and `/platform-targets` routes write canonical rows.
+- [x] Campaign create/update/list persists and returns `target_ids` and
+      `collection_ids`; legacy `group_id` / `batch_ids` stay compatible.
+- [x] Runner resolves selected targets, collections, caps, silencing, misses and
+      success resets from canonical tables.
+- [x] Sidebar order: Accounts above Market; Groups replaced by one Targets page.
+- [x] Accounts page no longer duplicates target management; it links to Targets.
+- [x] Campaign builder selects multiple targets or target collections with live counts.
+- [x] Startup group seeding now only touches the default account and empty demo
+      accounts, so live non-default accounts (e.g. CSE) are not populated silently.
+- [x] Live data moved to PSE workspace #3 and account #1 renamed `PrintShopELd`
+      without changing its id, WhatsApp session or app_meta keys; empty account #3 removed.
+- [x] Product seeder now defaults to `backend/seed_data/products.json`, a 186-row
+      snapshot of the live catalog (names, captions, categories, status and timestamps).
+- [x] Backend test suite and `npm run build` pass after the move.

@@ -69,14 +69,42 @@ cd ..\frontend
 npm install
 ```
 
+## Workspaces, accounts and targets
+
+One dashboard, one FastAPI process and one SQLite database. A **workspace** groups
+**accounts** (publishing destinations); every owned row carries `workspace_id` and
+`account_id`. The active scope comes from the `X-Workspace-Id` / `X-Account-Id`
+headers (or query params). Missing headers default to account #1, and legacy NULL
+scope columns are treated as the default account at read time.
+
+- **Accounts** sits above **Market** in the sidebar and is only for creating,
+  switching and configuring workspaces/accounts.
+- **Targets** is the single place to manage publishing destinations. It supports
+  platform / kind / status filters, silenced targets and reusable collections.
+- Targets belong to exactly one account/workspace and are never shared. Clients are
+  separate DM recipients and are not publishing targets.
+- The canonical tables are `targets`, `target_collections`,
+  `target_collection_members`, `campaign_targets` and
+  `campaign_target_collections`. The older `groups`, `platform_targets`,
+  `group_batches`, `group_batch_members` and `campaign_group_batches` names are
+  read-compatible views; writes always go to the canonical tables.
+- WhatsApp groups keep their original ids in `targets`, so existing posts, run
+  targets, events and history remain valid. Legacy columns (`n`,
+  `isPostedProductToday`, `is_my_group`, `is_core`, `failures`, `is_silenced`)
+  remain for runner compatibility.
+- The live catalog lives in the **PSE** workspace (#3). Account #1 is named
+  `PrintShopELd` and keeps its original id, WhatsApp session and metadata.
+  `Custom Software Engineering` remains a separate account in workspace #2.
+
 ## Seeding groups
 
 Drop the original `target_groups.py` into `backend/` (it may expose `CORE_GROUPS`,
 `MARKETING_GROUPS`, `GROUP_CATEGORIES` and optionally `GROUP_LINKS`), then either:
 
-- restart the app — seeding is idempotent and runs automatically when the file is present;
+- restart the app — the default account (and empty demo accounts) are seeded
+  automatically; live non-default accounts are never populated silently;
 - run `.\venv\Scripts\python.exe seed_groups.py` from `backend/`;
-- upload a JSON seed file from the Groups page (or `POST /admin/seed-groups/upload`).
+- upload a JSON seed file from the Targets page (or `POST /admin/seed-groups/upload`).
 
 The supplied reference copy is also picked up from `backend/adopt/target_groups.py`
 when no file exists directly in `backend/`. The current seed has 51 core and 338
@@ -100,9 +128,9 @@ empty fields are filled.
 
 ## Seeding products
 
-The supplied exports live in `backend/adopt/products/` (`wa_products.json`,
-`instagram_posts.json`, `linkedin_posts.json`). They are local/adoption files and
-are ignored by git. Import them from the Products page with **Seed products**, or:
+The default catalog is `backend/seed_data/products.json`, a 186-row snapshot of the
+live catalog (names, captions, categories, status and timestamps). Import it from the
+Products page with **Seed products**, or:
 
 ```bash
 cd backend
@@ -110,44 +138,56 @@ cd backend
 .\venv\Scripts\python.exe seed_products.py --dry-run  # report only
 ```
 
+The older adoption exports in `backend/adopt/products/` (`wa_products.json`,
+`instagram_posts.json`, `linkedin_posts.json`) are local/adoption files and are
+ignored by git. Pass them explicitly when you need that legacy import:
+
+```bash
+.\venv\Scripts\python.exe seed_products.py ..\backend\adopt\products
+```
+
 Options:
 
-- `--preserve-status` — keep the 24 Instagram items the source marks as posted
-  (by default Instagram items are imported as **Not posted**, because "posted"
-  there means Instagram, not WhatsApp).
+- `--preserve-status` — keep source status for Instagram items (by default Instagram
+  items are imported as **Not posted**, because "posted" there means Instagram, not
+  WhatsApp).
 - `--all-pending` — import every product as **Not posted**, including WhatsApp
   products the source marks as posted.
-- `path ...` — JSON files or folders to read instead of the default directory.
+- `path ...` — JSON files or folders to read instead of the default catalog.
 
 Mapping: `link` is the source URL, WhatsApp names keep `product_name` verbatim,
 Instagram items are named `Instagram Reel <id>` / `Instagram Post <id>`, category
 is `whatsapp` or `instagram`, and `media_url` stays empty. WhatsApp `posted`
 items get `posted_at`/`last_posted_at` from the source date and time.
-`description` is only filled from a non-empty Instagram caption (the current
-exports have none). Scheduling fields are ignored; campaigns own scheduling.
+`description` is only filled from a non-empty caption. Scheduling fields are
+ignored; campaigns own scheduling.
 
-Seeding is idempotent: products are matched by exact link (no URL normalisation),
-existing rows are never overwritten or deleted, and only blank name/description/
-category/media-url fields are filled. Invalid/non-http links are skipped with a
-warning. The API equivalent is `POST /admin/seed-products` (optional query flags
-`dry_run`, `preserve_status`, `all_pending`). Nothing is seeded automatically at
-startup, so products deleted in the UI stay deleted.
+Seeding is idempotent: products are matched by exact link/name (no URL
+normalisation), existing rows are never overwritten or deleted, and only blank
+name/description/category/media-url fields are filled. Invalid/non-http links are
+skipped with a warning. The API equivalent is `POST /admin/seed-products` (optional
+query flags `dry_run`, `preserve_status`, `all_pending`). Nothing is seeded
+automatically at startup, so products deleted in the UI stay deleted.
 
 ## Campaigns
 
-- Kinds: product → group(s), product → client(s), or my-group link → group(s).
-- Targets: one group/client, **several selected clients**, one or more reusable group
-  batches, or every active group/client.
-- **Group batches** are named, reusable presets managed on the Groups page. A batch is a
-  live link, not a snapshot: every campaign that selects it resolves the current member
-  groups at run time, so editing a batch changes all campaigns that use it on their next
-  run. A campaign may select several batches; duplicate groups are counted once, and
-  inactive or currently capped groups are filtered out at run time. A batch can be
-  deleted only after it has been removed from every campaign.
-- All-target and group-batch campaigns post in batches of `batch_size` and keep looping
-  inside the same run until the whole cycle is covered; the cursor resets only at cycle
-  end, so nobody is skipped or repeated early. `BATCH_PAUSE_SECONDS` (default 5) paces the
-  gaps between batches. The existing single-group and all-groups scopes are unchanged.
+- Kinds: product → target(s), product → client(s), or my-group link → target(s).
+- A campaign can select one target, several selected targets, one or more reusable
+  **target collections**, or every active target. Legacy scopes `single` / `batch`
+  are accepted as aliases for `selected` / `collection`.
+- Target collections are named, reusable presets managed on the Targets page. A
+  collection is a live link, not a snapshot: every campaign that selects it resolves
+  the current members at run time, so editing a collection changes all campaigns
+  that use it on their next run. A collection may be selected by several campaigns;
+  duplicate targets are counted once, and inactive, silenced or currently capped
+  targets are filtered out at run time.
+- All-target and collection campaigns post in batches of `batch_size` and keep
+  looping inside the same run until the whole cycle is covered; the cursor resets
+  only at cycle end, so nobody is skipped or repeated early. `BATCH_PAUSE_SECONDS`
+  (default 5) paces the gaps between batches.
+- Link marketing uses only "my groups" that have a link; core groups are prioritised
+  as sources and excluded as targets. Links are posted exactly like product posts,
+  with the same daily caps and batch cursor.
 - Repeat daily / weekly / monthly at a chosen day and time. Busy slots push forward to
   the next free slot; a manual early run keeps the scheduled slot. Cancel works while a
   run is in progress.
@@ -156,9 +196,14 @@ startup, so products deleted in the UI stay deleted.
 
 `http://127.0.0.1:8000/docs` while the server is running.
 
-Routes: `/health`, `/version`, `/products`, `/groups`, `/group-batches`, `/clients`,
-`/campaigns`, `/schedules`, `/analytics`, `/logs`, `/upload` (+ `/uploads/*`),
-`/admin/seed-groups` (+ `/admin/seed-groups/upload`), `/admin/seed-products`.
+Core routes: `/health`, `/version`, `/scope`, `/workspaces`, `/accounts`,
+`/workspace-templates`, `/products`, `/targets`, `/target-collections`, `/clients`,
+`/group-batches` (legacy alias for target collections), `/campaigns`, `/schedules`,
+`/analytics`, `/logs`, `/upload` (+ `/uploads/*`), `/admin/seed-groups`
+(+ `/admin/seed-groups/upload`), `/admin/seed-products`.
+
+Legacy routes `/groups`, `/group-batches` and `/platform-targets` remain available
+for compatibility and write to the canonical target tables.
 
 ## Disclaimer
 For educational purposes only. Comply with WhatsApp's Terms of Service. Use a test WhatsApp account, never your primary number.

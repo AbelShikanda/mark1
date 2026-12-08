@@ -33,5 +33,47 @@ React and TypeScript are not alternatives: React is a UI framework typically wri
 ## Anti-detection
 - Persistent user-data-dir session, disabled Blink AutomationControlled, random typing/post delays.
 
+## Multi-workspace / multi-account scoping
+- One dashboard, one FastAPI process and one SQLite database still. A workspace
+  groups accounts; every owned table carries `workspace_id` + `account_id`.
+- The active scope comes from `X-Workspace-Id` / `X-Account-Id` headers (or query
+  params), resolved by middleware into a contextvar. Missing headers default to
+  account #1, and legacy NULL scope columns are treated as the default account at
+  read time, so existing data and tests keep working.
+- Per-account isolation is enforced in SQL, not just the UI: cross-scope edits and
+  lookups return 404. Campaign claiming is per account, so different accounts can
+  run at the same time; one account still runs one campaign at a time.
+- WhatsApp keeps the Playwright runner with one browser profile per account.
+  Instagram/Facebook/LinkedIn/X use an adapter seam. `auth_mode == "mock"` (DEMO)
+  always selects the offline mock adapter, which needs no credentials and never
+  launches a browser; this includes WhatsApp DEMO accounts.
+- Workspace templates snapshot products or campaigns and clone independent rows
+  into another account in the same workspace. DEMO -> OAuth only changes
+  `auth_mode`/`credentials_ref`; products, campaigns and history are untouched.
+
 ## Deferred (not now)
-- Other social platforms, auth, multi-user, deployment, billing.
+- Real Graph/LinkedIn/X publishing clients (the adapter seam and mock path are in
+  place; OAuth Meta fails safely until a client is configured).
+- Auth, multi-user permissions, deployment, billing.
+
+## Canonical publishing targets (2026-12-07)
+- One physical destination store: `targets` plus `target_collections` and their
+  campaign link tables. `groups`, `platform_targets`, `group_batches`,
+  `group_batch_members` and `campaign_group_batches` are read-only compatibility
+  views, not separate stores.
+- WhatsApp groups keep their original ids 1:1 in `targets`, so existing posts,
+  run targets, events and history remain valid. Legacy column names (`n`,
+  `isPostedProductToday`, `is_my_group`, `is_core`, `failures`, `is_silenced`)
+  stay on the canonical table to keep the runner small and compatible.
+- Targets are owned by an account/workspace and are never shared. Clients remain
+  separate DM recipients. The UI has one Targets page with platform/kind/status
+  filters and one collection editor; Accounts only links to it.
+- Campaigns store selected target ids in `campaign_targets` and selected
+  collections in `campaign_target_collections`. Legacy scopes `single` and
+  `batch` are accepted as aliases for `selected` and `collection`.
+- Startup group seeding is limited to the default account and empty demo
+  accounts. Seeding every account copied PSE's marketing groups into unrelated
+  live accounts such as CSE; live non-default accounts now start empty until
+  the user adds targets.
+- The live catalog moved to PSE workspace #3. Account #1 keeps its id, WhatsApp
+  session and metadata; only its label and workspace changed.
