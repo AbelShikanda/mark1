@@ -7,9 +7,12 @@ import { useBatches, type Batch } from '../hooks/useBatches';
 import { ACTION_BTN_NEUTRAL, BTN_PRIMARY, BTN_SECONDARY, CARD_PAD, INPUT, MUTED, SUBTLE } from '../ui';
 import { isValidUrl, normalizeUrl } from '../validation';
 
-type Group = {
+type Target = {
   id: number;
+  platform: string;
+  kind: string;
   name: string;
+  external_id: string | null;
   category: string | null;
   location: string | null;
   n: number;
@@ -27,36 +30,46 @@ type Group = {
   last_success_at: string | null;
 };
 
+const PLATFORMS = ['whatsapp', 'instagram', 'facebook', 'linkedin', 'x', 'telegram', 'tiktok'];
+const KINDS = ['group', 'page', 'profile', 'account', 'channel', 'board'];
+
 const EMPTY = {
+  platform: 'whatsapp',
+  kind: 'group',
   name: '',
+  externalId: '',
   category: '',
   location: '',
   n: '1',
   link: '',
-  isMyGroup: false,
+  isMyTarget: false,
   isCore: false,
 };
 
-export default function GroupsPage() {
-  const [groups, setGroups] = useState<Group[]>([]);
+export default function TargetsPage({ platform: activePlatform = 'whatsapp' }: { platform?: string }) {
+  const defaultKind = activePlatform === 'whatsapp' ? 'group' : 'page';
+  const [targets, setTargets] = useState<Target[]>([]);
+  const [platform, setPlatform] = useState(activePlatform);
+  const [kind, setKind] = useState(defaultKind);
   const [name, setName] = useState('');
+  const [externalId, setExternalId] = useState('');
   const [category, setCategory] = useState('');
   const [location, setLocation] = useState('');
   const [n, setN] = useState('1');
   const [link, setLink] = useState('');
-  const [isMyGroup, setIsMyGroup] = useState(false);
+  const [isMyTarget, setIsMyTarget] = useState(false);
   const [isCore, setIsCore] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
-  const [filter, setFilter] = useState<'all' | 'mine' | 'core' | 'inactive'>('all');
-  const [view, setView] = useState<'groups' | 'batches' | 'silenced'>('groups');
+  const [filter, setFilter] = useState<'all' | 'mine' | 'core' | 'inactive' | 'whatsapp' | 'social'>('all');
+  const [view, setView] = useState<'targets' | 'batches' | 'silenced'>('targets');
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const { batches, create: createBatch, update: updateBatch, remove: removeBatchApi } = useBatches('group');
+  const { batches, create: createBatch, update: updateBatch, remove: removeBatchApi } = useBatches('target');
   const [batchName, setBatchName] = useState('');
   const [batchDescription, setBatchDescription] = useState('');
-  const [batchGroupIds, setBatchGroupIds] = useState<number[]>([]);
+  const [batchTargetIds, setBatchTargetIds] = useState<number[]>([]);
   const [batchSearch, setBatchSearch] = useState('');
   const [editingBatchId, setEditingBatchId] = useState<number | null>(null);
   const [batchSaving, setBatchSaving] = useState(false);
@@ -64,8 +77,8 @@ export default function GroupsPage() {
 
   const load = async () => {
     try {
-      const res = await api.get<Group[]>('/groups');
-      setGroups(Array.isArray(res.data) ? res.data : []);
+      const res = await api.get<Target[]>('/targets');
+      setTargets(Array.isArray(res.data) ? res.data : []);
     } catch (err) {
       setError(getErrorMessage(err));
     }
@@ -76,25 +89,31 @@ export default function GroupsPage() {
   }, []);
 
   const resetForm = () => {
+    setPlatform(activePlatform);
+    setKind(defaultKind);
     setName(EMPTY.name);
+    setExternalId(EMPTY.externalId);
     setCategory(EMPTY.category);
     setLocation(EMPTY.location);
     setN(EMPTY.n);
     setLink(EMPTY.link);
-    setIsMyGroup(EMPTY.isMyGroup);
+    setIsMyTarget(EMPTY.isMyTarget);
     setIsCore(EMPTY.isCore);
     setEditingId(null);
   };
 
-  const startEdit = (g: Group) => {
-    setView('groups');
+  const startEdit = (g: Target) => {
+    setView('targets');
     setEditingId(g.id);
+    setPlatform(g.platform || 'whatsapp');
+    setKind(g.kind || 'group');
     setName(g.name);
+    setExternalId(g.external_id ?? '');
     setCategory(g.category ?? '');
     setLocation(g.location ?? '');
     setN(String(g.n));
     setLink(g.link ?? '');
-    setIsMyGroup(Boolean(g.is_my_group));
+    setIsMyTarget(Boolean(g.is_my_group));
     setIsCore(Boolean(g.is_core));
     setError(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -104,24 +123,27 @@ export default function GroupsPage() {
     e.preventDefault();
     setError(null);
     if (!isValidUrl(link)) {
-      setError('Enter a valid group link, for example https://chat.whatsapp.com/…');
+      setError('Enter a valid target link, for example https://chat.whatsapp.com/…');
       return;
     }
     setSaving(true);
     const payload = {
+      platform: platform.trim().toLowerCase() || 'whatsapp',
+      kind: kind.trim().toLowerCase() || 'group',
       name: name.trim(),
+      external_id: externalId.trim() || null,
       category: category || null,
       location: location || null,
       n: parseInt(n, 10) || 1,
       link: normalizeUrl(link) || null,
-      is_my_group: isMyGroup,
+      is_my_group: isMyTarget,
       is_core: isCore,
     };
     try {
       if (editingId) {
-        await api.patch(`/groups/${editingId}`, payload);
+        await api.patch(`/targets/${editingId}`, payload);
       } else {
-        await api.post('/groups', payload);
+        await api.post('/targets', payload);
       }
       resetForm();
       await load();
@@ -132,12 +154,12 @@ export default function GroupsPage() {
     }
   };
 
-  const remove = async (group: Group) => {
-    if (!window.confirm(`Delete group “${group.name}”? This cannot be undone.`)) return;
+  const remove = async (group: Target) => {
+    if (!window.confirm(`Delete target “${group.name}”? This cannot be undone.`)) return;
     setError(null);
     setBusyId(group.id);
     try {
-      await api.delete(`/groups/${group.id}`);
+      await api.delete(`/targets/${group.id}`);
       if (editingId === group.id) resetForm();
       await load();
     } catch (err) {
@@ -147,11 +169,11 @@ export default function GroupsPage() {
     }
   };
 
-  const toggleActive = async (group: Group) => {
+  const toggleActive = async (group: Target) => {
     setError(null);
     setBusyId(group.id);
     try {
-      await api.patch(`/groups/${group.id}/active`, { is_active: !group.is_active });
+      await api.patch(`/targets/${group.id}/active`, { is_active: !group.is_active });
       await load();
     } catch (err) {
       setError(getErrorMessage(err));
@@ -160,11 +182,11 @@ export default function GroupsPage() {
     }
   };
 
-  const unsilence = async (group: Group) => {
+  const unsilence = async (group: Target) => {
     setError(null);
     setBusyId(group.id);
     try {
-      await api.post(`/groups/${group.id}/unsilence`);
+      await api.post(`/targets/${group.id}/unsilence`);
       await load();
     } catch (err) {
       setError(getErrorMessage(err));
@@ -176,7 +198,7 @@ export default function GroupsPage() {
   const resetBatchForm = () => {
     setBatchName('');
     setBatchDescription('');
-    setBatchGroupIds([]);
+    setBatchTargetIds([]);
     setBatchSearch('');
     setEditingBatchId(null);
   };
@@ -186,33 +208,33 @@ export default function GroupsPage() {
     setEditingBatchId(batch.id);
     setBatchName(batch.name);
     setBatchDescription(batch.description ?? '');
-    setBatchGroupIds(batch.ids);
+    setBatchTargetIds(batch.ids);
     setBatchSearch('');
     setError(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const toggleBatchGroup = (id: number) => {
-    setBatchGroupIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  const toggleBatchTarget = (id: number) => {
+    setBatchTargetIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
   const saveBatch = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     if (!batchName.trim()) {
-      setError('Give the group batch a name.');
+      setError('Give the target collection a name.');
       return;
     }
-    if (batchGroupIds.length === 0) {
-      setError('Select at least one group for this batch.');
+    if (batchTargetIds.length === 0) {
+      setError('Select at least one target for this collection.');
       return;
     }
     setBatchSaving(true);
     try {
       if (editingBatchId) {
-        await updateBatch(editingBatchId, batchName.trim(), batchDescription.trim(), batchGroupIds);
+        await updateBatch(editingBatchId, batchName.trim(), batchDescription.trim(), batchTargetIds);
       } else {
-        await createBatch(batchName.trim(), batchDescription.trim(), batchGroupIds);
+        await createBatch(batchName.trim(), batchDescription.trim(), batchTargetIds);
       }
       resetBatchForm();
     } catch (err) {
@@ -223,7 +245,7 @@ export default function GroupsPage() {
   };
 
   const removeBatch = async (batch: Batch) => {
-    if (!window.confirm(`Delete group batch “${batch.name}”? This cannot be undone.`)) return;
+    if (!window.confirm(`Delete target collection “${batch.name}”? This cannot be undone.`)) return;
     setError(null);
     setBatchBusyId(batch.id);
     try {
@@ -237,32 +259,36 @@ export default function GroupsPage() {
   };
 
   const batchSearchTerm = batchSearch.trim().toLowerCase();
-  const batchGroupOptions = groups.filter((g) => {
+  const batchTargetOptions = targets.filter((g) => {
     if (!batchSearchTerm) return true;
-    return [g.name, g.category, g.location].some((value) =>
+    return [g.name, g.platform, g.kind, g.external_id, g.category, g.location].some((value) =>
       (value ?? '').toLowerCase().includes(batchSearchTerm),
     );
   });
 
-  const selectAllBatchGroups = () => {
-    setBatchGroupIds((prev) => Array.from(new Set([...prev, ...batchGroupOptions.map((g) => g.id)])));
+  const selectAllBatchTargets = () => {
+    setBatchTargetIds((prev) => Array.from(new Set([...prev, ...batchTargetOptions.map((g) => g.id)])));
   };
 
-  const clearBatchGroups = () => setBatchGroupIds([]);
+  const clearBatchTargets = () => setBatchTargetIds([]);
 
-  const baseGroups = groups.filter((g) => {
+  const baseTargets = targets.filter((g) => {
     if (filter === 'mine') return Boolean(g.is_my_group);
     if (filter === 'core') return Boolean(g.is_core);
     if (filter === 'inactive') return !g.is_active;
+    if (filter === 'whatsapp') return g.platform === 'whatsapp';
+    if (filter === 'social') return g.platform !== 'whatsapp';
     return true;
   });
-  const silencedGroups = groups.filter((g) => Boolean(g.is_silenced));
+  const silencedTargets = targets.filter((g) => Boolean(g.is_silenced));
 
-  const groupsTable = useTableFilters<Group>(
-    baseGroups,
-    (g) => [g.name, g.category, g.location, g.link].filter(Boolean).join(' '),
+  const targetsTable = useTableFilters<Target>(
+    baseTargets,
+    (g) => [g.name, g.platform, g.kind, g.external_id, g.category, g.location, g.link].filter(Boolean).join(' '),
     [
       { key: 'name', label: 'Name', getValue: (g) => g.name },
+      { key: 'platform', label: 'Platform', getValue: (g) => g.platform },
+      { key: 'kind', label: 'Kind', getValue: (g) => g.kind },
       { key: 'category', label: 'Category', getValue: (g) => g.category ?? '' },
       { key: 'location', label: 'Location', getValue: (g) => g.location ?? '' },
       {
@@ -288,11 +314,11 @@ export default function GroupsPage() {
     ],
   );
 
-  const silencedTable = useTableFilters<Group>(
-    silencedGroups,
+  const silencedTable = useTableFilters<Target>(
+    silencedTargets,
     (g) => [g.name, g.category, g.location, g.silence_reason].filter(Boolean).join(' '),
     [
-      { key: 'name', label: 'Group', getValue: (g) => g.name },
+      { key: 'name', label: 'Target', getValue: (g) => g.name },
       { key: 'category', label: 'Category', getValue: (g) => g.category ?? '' },
       { key: 'location', label: 'Location', getValue: (g) => g.location ?? '' },
     ],
@@ -301,10 +327,10 @@ export default function GroupsPage() {
   const batchesTable = useTableFilters<Batch>(
     batches,
     (batch) => [batch.name, batch.description].filter(Boolean).join(' '),
-    [{ key: 'batch', label: 'Batch', getValue: (batch) => batch.name }],
+    [{ key: 'collection', label: 'Collection', getValue: (batch) => batch.name }],
   );
 
-  const groupsColumns: DataTableColumn<Group>[] = [
+  const targetsColumns: DataTableColumn<Target>[] = [
     {
       key: 'name',
       header: 'Name',
@@ -317,6 +343,33 @@ export default function GroupsPage() {
           {g.is_silenced && <div className="text-xs text-red-600 dark:text-red-400">Silenced: {g.silence_reason ?? 'too many misses'}</div>}
         </div>
       ),
+    },
+    {
+      key: 'platform',
+      header: 'Platform',
+      filter: {
+        type: 'select',
+        placeholder: 'All platforms',
+        options: PLATFORMS.map((value) => ({ value, label: value })),
+      },
+      cellClassName: 'text-xs',
+      cell: (g) => (
+        <div>
+          <div className="font-medium capitalize">{g.platform}</div>
+          {g.external_id && <div className="truncate text-slate-400">{g.external_id}</div>}
+        </div>
+      ),
+    },
+    {
+      key: 'kind',
+      header: 'Kind',
+      filter: {
+        type: 'select',
+        placeholder: 'All kinds',
+        options: KINDS.map((value) => ({ value, label: value })),
+      },
+      cellClassName: 'text-xs capitalize text-slate-500 dark:text-[#a3a3a3]',
+      cell: (g) => g.kind,
     },
     {
       key: 'category',
@@ -408,11 +461,11 @@ export default function GroupsPage() {
     },
   ];
 
-  const silencedColumns: DataTableColumn<Group>[] = [
+  const silencedColumns: DataTableColumn<Target>[] = [
     {
       key: 'name',
-      header: 'Group',
-      filter: { type: 'text', placeholder: 'Filter group' },
+      header: 'Target',
+      filter: { type: 'text', placeholder: 'Filter target' },
       cell: (g) => (
         <div>
           <div className="font-medium">{g.name}</div>
@@ -488,8 +541,8 @@ export default function GroupsPage() {
   const batchColumns: DataTableColumn<Batch>[] = [
     {
       key: 'batch',
-      header: 'Batch',
-      filter: { type: 'text', placeholder: 'Filter batch' },
+      header: 'Collection',
+      filter: { type: 'text', placeholder: 'Filter collection' },
       cell: (batch) => (
         <div>
           <div className="font-medium">{batch.name}</div>
@@ -498,8 +551,8 @@ export default function GroupsPage() {
       ),
     },
     {
-      key: 'groups',
-      header: 'Groups',
+      key: 'targets',
+      header: 'Targets',
       cellClassName: 'text-xs',
       cell: (batch) => batch.itemCount,
     },
@@ -547,39 +600,46 @@ export default function GroupsPage() {
 
   return (
     <div className="space-y-4">
-      <h1 className="text-2xl font-bold">Groups</h1>
+      <h1 className="text-2xl font-bold">Targets</h1>
       <ErrorBanner message={error} onDismiss={() => setError(null)} />
 
       <div className="sticky top-0 z-20 -mx-4 flex w-[calc(100%+2rem)] gap-1 border-b border-slate-200 bg-gray-50/95 px-4 py-2 backdrop-blur sm:-mx-6 sm:w-[calc(100%+3rem)] sm:px-6 dark:border-[#222] dark:bg-black/90">
-        <button type="button" onClick={() => setView('groups')} className={tabClass(view === 'groups')}>
-          Groups <span className="ml-1 rounded-full bg-slate-200 px-2 py-0.5 text-xs text-slate-600 dark:bg-[#111] dark:text-[#d4d4d4]">{groups.length}</span>
+        <button type="button" onClick={() => setView('targets')} className={tabClass(view === 'targets')}>
+          Targets <span className="ml-1 rounded-full bg-slate-200 px-2 py-0.5 text-xs text-slate-600 dark:bg-[#111] dark:text-[#d4d4d4]">{targets.length}</span>
         </button>
         <button type="button" onClick={() => setView('silenced')} className={tabClass(view === 'silenced')}>
-          Silenced <span className="ml-1 rounded-full bg-red-100 px-2 py-0.5 text-xs text-red-700 dark:bg-red-950/60 dark:text-red-200">{silencedGroups.length}</span>
+          Silenced <span className="ml-1 rounded-full bg-red-100 px-2 py-0.5 text-xs text-red-700 dark:bg-red-950/60 dark:text-red-200">{silencedTargets.length}</span>
         </button>
         <button type="button" onClick={() => setView('batches')} className={tabClass(view === 'batches')}>
-          Group batches <span className="ml-1 rounded-full bg-indigo-100 px-2 py-0.5 text-xs text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200">{batches.length}</span>
+          Collections <span className="ml-1 rounded-full bg-indigo-100 px-2 py-0.5 text-xs text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200">{batches.length}</span>
         </button>
       </div>
 
-      {view === 'groups' && (
+      {view === 'targets' && (
         <>
           <div className={CARD_PAD}>
             <form onSubmit={save} className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <select className={INPUT} value={platform} onChange={(e) => setPlatform(e.target.value)} aria-label="Target platform">
+                {PLATFORMS.map((value) => <option key={value} value={value}>{value}</option>)}
+              </select>
+              <select className={INPUT} value={kind} onChange={(e) => setKind(e.target.value)} aria-label="Target kind">
+                {KINDS.map((value) => <option key={value} value={value}>{value}</option>)}
+              </select>
               <input className={INPUT} placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
+              <input className={INPUT} placeholder="External ID (optional)" value={externalId} onChange={(e) => setExternalId(e.target.value)} />
               <input className={INPUT} placeholder="Category (optional)" value={category} onChange={(e) => setCategory(e.target.value)} />
               <input className={INPUT} placeholder="Location / region (optional)" value={location} onChange={(e) => setLocation(e.target.value)} />
               <input className={INPUT} type="number" min="1" placeholder="Posts per day (n)" value={n} onChange={(e) => setN(e.target.value)} />
-              <input className={`${INPUT} md:col-span-2`} inputMode="url" placeholder="My group link (e.g. chat.whatsapp.com/…)" value={link} onChange={(e) => setLink(e.target.value)} />
+              <input className={`${INPUT} md:col-span-2`} inputMode="url" placeholder="Target link (optional)" value={link} onChange={(e) => setLink(e.target.value)} />
               <label className="flex items-center gap-2 text-sm">
-                <input type="checkbox" checked={isMyGroup} onChange={(e) => setIsMyGroup(e.target.checked)} /> My group
+                <input type="checkbox" checked={isMyTarget} onChange={(e) => setIsMyTarget(e.target.checked)} /> My target
               </label>
               <label className="flex items-center gap-2 text-sm">
-                <input type="checkbox" checked={isCore} onChange={(e) => setIsCore(e.target.checked)} /> Core group
+                <input type="checkbox" checked={isCore} onChange={(e) => setIsCore(e.target.checked)} /> Core target
               </label>
               <div className="flex gap-2">
                 <button className={BTN_PRIMARY} disabled={saving || !name}>
-                  {saving ? 'Saving…' : editingId ? 'Save changes' : 'Add group'}
+                  {saving ? 'Saving…' : editingId ? 'Save changes' : 'Add target'}
                 </button>
                 {editingId && (
                   <button type="button" onClick={resetForm} className={BTN_SECONDARY}>
@@ -589,7 +649,8 @@ export default function GroupsPage() {
               </div>
             </form>
             <p className={`mt-2 text-xs ${MUTED}`}>
-              Core groups are prioritised as link sources and excluded as link targets. Only “My groups” with a link are used by link campaigns.
+              Targets are publishing destinations for this account. “My targets” with a link are used as link-campaign sources;
+              core targets are prioritised as sources and excluded as destinations.
             </p>
             <p className={`mt-2 text-xs ${MUTED}`}>
               The silence threshold and other automation parameters live on the Settings page.
@@ -598,33 +659,35 @@ export default function GroupsPage() {
 
           <section className="space-y-3">
             <TableToolbar
-              search={groupsTable.search}
-              onSearch={groupsTable.setSearch}
-              placeholder="Search groups by name, category, location, or link…"
-              count={groupsTable.count}
-              total={groupsTable.total}
-              onClear={groupsTable.clearFilters}
-              isFiltered={groupsTable.isFiltered}
+              search={targetsTable.search}
+              onSearch={targetsTable.setSearch}
+              placeholder="Search targets by name, category, location, or link…"
+              count={targetsTable.count}
+              total={targetsTable.total}
+              onClear={targetsTable.clearFilters}
+              isFiltered={targetsTable.isFiltered}
             >
               <select
                 className={`${INPUT} py-2 text-xs`}
                 value={filter}
                 onChange={(e) => setFilter(e.target.value as typeof filter)}
-                aria-label="Group visibility filter"
+                aria-label="Target visibility filter"
               >
-                <option value="all">All groups</option>
-                <option value="mine">My groups</option>
-                <option value="core">Core groups</option>
-                <option value="inactive">Disabled groups</option>
+                <option value="all">All targets</option>
+                <option value="whatsapp">WhatsApp targets</option>
+                <option value="social">Other platforms</option>
+                <option value="mine">My targets</option>
+                <option value="core">Core targets</option>
+                <option value="inactive">Disabled targets</option>
               </select>
             </TableToolbar>
             <DataTable
-              columns={groupsColumns}
-              rows={groupsTable.filtered}
+              columns={targetsColumns}
+              rows={targetsTable.filtered}
               rowKey={(g) => g.id}
-              filters={groupsTable.values}
-              onFilterChange={groupsTable.setFilter}
-              emptyMessage="No groups match the current filters."
+              filters={targetsTable.values}
+              onFilterChange={targetsTable.setFilter}
+              emptyMessage="No targets match the current filters."
               minWidth="760px"
               rowClassName={(g) => (editingId === g.id ? 'bg-indigo-50/60 dark:bg-indigo-950/30' : '')}
             />
@@ -635,17 +698,17 @@ export default function GroupsPage() {
       {view === 'silenced' && (
         <section className="space-y-3">
           <div>
-            <h2 className="text-xl font-bold">Silenced groups</h2>
+            <h2 className="text-xl font-bold">Silenced targets</h2>
             <p className={`mt-1 text-xs ${MUTED}`}>
-              Groups are silenced after repeated consecutive misses and are skipped by campaigns until you clear them.
-              Clearing a group resets its consecutive miss count so it becomes eligible again.
+              Targets are silenced after repeated consecutive misses and are skipped by campaigns until you clear them.
+              Clearing a target resets its consecutive miss count so it becomes eligible again.
             </p>
           </div>
 
           <TableToolbar
             search={silencedTable.search}
             onSearch={silencedTable.setSearch}
-            placeholder="Search silenced groups…"
+            placeholder="Search silenced targets…"
             count={silencedTable.count}
             total={silencedTable.total}
             onClear={silencedTable.clearFilters}
@@ -657,7 +720,7 @@ export default function GroupsPage() {
             rowKey={(g) => g.id}
             filters={silencedTable.values}
             onFilterChange={silencedTable.setFilter}
-            emptyMessage="No groups are silenced."
+            emptyMessage="No targets are silenced."
             minWidth="760px"
           />
         </section>
@@ -666,10 +729,10 @@ export default function GroupsPage() {
       {view === 'batches' && (
         <div className="w-full space-y-4">
           <div>
-            <h2 className="text-xl font-bold">Group batches</h2>
+            <h2 className="text-xl font-bold">Target collections</h2>
             <p className={`mt-1 text-xs ${MUTED}`}>
-              Reusable, live-linked presets. A campaign that uses a batch always resolves its groups at run time, so
-              editing the batch changes every campaign that references it on its next run.
+              Reusable, live-linked groups of targets. A campaign that uses a collection always resolves its targets at
+              run time, so editing the collection changes every campaign that references it on its next run.
             </p>
           </div>
 
@@ -677,7 +740,7 @@ export default function GroupsPage() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <input
                 className={INPUT}
-                placeholder="Batch name"
+                placeholder="Collection name"
                 value={batchName}
                 onChange={(e) => setBatchName(e.target.value)}
               />
@@ -692,30 +755,30 @@ export default function GroupsPage() {
             <div className={`flex flex-wrap items-center gap-2 text-xs ${MUTED}`}>
               <input
                 className={`${INPUT} min-w-[220px] flex-1`}
-                placeholder="Search groups by name, category or location"
+                placeholder="Search targets by name, category or location"
                 value={batchSearch}
                 onChange={(e) => setBatchSearch(e.target.value)}
               />
-              <button type="button" className="text-indigo-600 hover:underline dark:text-indigo-400" onClick={selectAllBatchGroups}>
+              <button type="button" className="text-indigo-600 hover:underline dark:text-indigo-400" onClick={selectAllBatchTargets}>
                 Select all
               </button>
-              <button type="button" className="text-slate-500 hover:underline dark:text-[#a3a3a3]" onClick={clearBatchGroups}>
+              <button type="button" className="text-slate-500 hover:underline dark:text-[#a3a3a3]" onClick={clearBatchTargets}>
                 Clear
               </button>
-              <span className="font-medium text-slate-700 dark:text-[#e5e5e5]">{batchGroupIds.length} selected</span>
+              <span className="font-medium text-slate-700 dark:text-[#e5e5e5]">{batchTargetIds.length} selected</span>
             </div>
 
             <div className="max-h-64 overflow-y-auto rounded border border-slate-200 p-2 dark:border-[#222]">
-              {batchGroupOptions.length === 0 && (
-                <div className="p-2 text-xs text-slate-400 dark:text-[#737373]">No groups match this search.</div>
+              {batchTargetOptions.length === 0 && (
+                <div className="p-2 text-xs text-slate-400 dark:text-[#737373]">No targets match this search.</div>
               )}
-              {batchGroupOptions.map((g) => (
+              {batchTargetOptions.map((g) => (
                 <label key={g.id} className="flex items-center justify-between gap-2 rounded px-1 py-1 text-sm hover:bg-slate-50 dark:hover:bg-[#161616]">
                   <span className="flex items-center gap-2">
                     <input
                       type="checkbox"
-                      checked={batchGroupIds.includes(g.id)}
-                      onChange={() => toggleBatchGroup(g.id)}
+                      checked={batchTargetIds.includes(g.id)}
+                      onChange={() => toggleBatchTarget(g.id)}
                     />
                     <span>{g.name}</span>
                   </span>
@@ -734,9 +797,9 @@ export default function GroupsPage() {
             <div className="flex flex-wrap gap-2">
               <button
                 className={BTN_PRIMARY}
-                disabled={batchSaving || !batchName.trim() || batchGroupIds.length === 0}
+                disabled={batchSaving || !batchName.trim() || batchTargetIds.length === 0}
               >
-                {batchSaving ? 'Saving…' : editingBatchId ? 'Save batch changes' : 'Create batch'}
+                {batchSaving ? 'Saving…' : editingBatchId ? 'Save collection changes' : 'Create collection'}
               </button>
               {editingBatchId && (
                 <button type="button" onClick={resetBatchForm} className={BTN_SECONDARY}>
@@ -749,7 +812,7 @@ export default function GroupsPage() {
           <TableToolbar
             search={batchesTable.search}
             onSearch={batchesTable.setSearch}
-            placeholder="Search batches…"
+            placeholder="Search collections…"
             count={batchesTable.count}
             total={batchesTable.total}
             onClear={batchesTable.clearFilters}
@@ -761,7 +824,7 @@ export default function GroupsPage() {
             rowKey={(batch) => batch.id}
             filters={batchesTable.values}
             onFilterChange={batchesTable.setFilter}
-            emptyMessage="No group batches yet."
+            emptyMessage="No target collections yet."
             minWidth="620px"
             maxHeight="max-h-[55vh]"
             rowClassName={(batch) => (editingBatchId === batch.id ? 'bg-indigo-50/60 dark:bg-indigo-950/30' : '')}

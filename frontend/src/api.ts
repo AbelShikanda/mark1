@@ -7,6 +7,58 @@ export const API_BASE = import.meta.env.VITE_API_BASE ?? '';
 
 export const api = axios.create({ baseURL: API_BASE });
 
+// ── active workspace/account ────────────────────────────────────────────
+// The dashboard persists the active scope so every request can send it as a
+// header. Missing keys keep the historical single-account behaviour.
+const SCOPE_WORKSPACE_KEY = 'active_workspace_id';
+const SCOPE_ACCOUNT_KEY = 'active_account_id';
+
+export type StoredScope = { workspaceId: number | null; accountId: number | null };
+
+function _readScopeInt(key: string): number | null {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw || raw === 'undefined' || raw === 'null') return null;
+    const value = Number(raw);
+    return Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getStoredScope(): StoredScope {
+  return {
+    workspaceId: _readScopeInt(SCOPE_WORKSPACE_KEY),
+    accountId: _readScopeInt(SCOPE_ACCOUNT_KEY),
+  };
+}
+
+export function setStoredScope(scope: StoredScope): void {
+  try {
+    if (scope.workspaceId) window.localStorage.setItem(SCOPE_WORKSPACE_KEY, String(scope.workspaceId));
+    else window.localStorage.removeItem(SCOPE_WORKSPACE_KEY);
+    if (scope.accountId) window.localStorage.setItem(SCOPE_ACCOUNT_KEY, String(scope.accountId));
+    else window.localStorage.removeItem(SCOPE_ACCOUNT_KEY);
+  } catch {
+    // localStorage unavailable; the backend still defaults to account #1.
+  }
+}
+
+export function scopeHeaders(): Record<string, string> {
+  const scope = getStoredScope();
+  const headers: Record<string, string> = {};
+  if (scope.workspaceId) headers['X-Workspace-Id'] = String(scope.workspaceId);
+  if (scope.accountId) headers['X-Account-Id'] = String(scope.accountId);
+  return headers;
+}
+
+api.interceptors.request.use((config) => {
+  for (const [key, value] of Object.entries(scopeHeaders())) {
+    config.headers.set(key, value);
+  }
+  return config;
+});
+
 // A stale backend (started before the latest routes were added) answers unknown
 // API paths with index.html. Surface that as a clear message instead of letting
 // the UI fail with confusing parse errors.

@@ -5,6 +5,7 @@ import DataTable, { TableToolbar, type DataTableColumn } from '../components/Dat
 import { useTableFilters } from '../hooks/useTableFilters';
 import { isValidMediaUrl, isValidUrl, normalizeMediaUrl, normalizeUrl } from '../validation';
 import { BTN_PRIMARY, CARD_PAD, INPUT, MUTED, NOTICE_SUCCESS } from '../ui';
+import { PLATFORM_ORDER, platformBadgeClass, platformLabel } from '../scope';
 
 type Product = {
   id: number;
@@ -13,6 +14,7 @@ type Product = {
   media_url: string | null;
   link: string | null;
   category: string | null;
+  platform: string | null;
   status: string;
   posted_at: string | null;
   last_posted_at: string | null;
@@ -36,6 +38,7 @@ const EMPTY = {
   mediaUrl: '',
   link: '',
   category: '',
+  platform: '',
 };
 
 type SeedSummary = {
@@ -60,6 +63,7 @@ export default function ProductsPage() {
   const [file, setFile] = useState<File | null>(null);
   const [link, setLink] = useState('');
   const [category, setCategory] = useState('');
+  const [platform, setPlatform] = useState('');
   const [editingId, setEditingId] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -89,6 +93,15 @@ export default function ProductsPage() {
     [products],
   );
 
+  const platformOptions = useMemo(
+    () =>
+      PLATFORM_ORDER.filter((value) => products.some((item) => item.platform === value)).map((value) => ({
+        value,
+        label: platformLabel(value),
+      })),
+    [products],
+  );
+
   const table = useTableFilters<Product>(
     products,
     (product) =>
@@ -108,6 +121,7 @@ export default function ProductsPage() {
     setFile(null);
     setLink(EMPTY.link);
     setCategory(EMPTY.category);
+    setPlatform(EMPTY.platform);
     setEditingId(null);
   };
 
@@ -118,6 +132,7 @@ export default function ProductsPage() {
     setMediaUrl(p.media_url ?? '');
     setLink(p.link ?? '');
     setCategory(p.category ?? '');
+    setPlatform(p.platform ?? '');
     setFile(null);
     setError(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -158,6 +173,7 @@ export default function ProductsPage() {
         media_url: media,
         link: normalizeUrl(link) || null,
         category: category || null,
+        platform: platform || null,
         status: editingId
           ? products.find((p) => p.id === editingId)?.status ?? 'isNotPosted'
           : 'isNotPosted',
@@ -274,6 +290,19 @@ export default function ProductsPage() {
       cell: (p) => p.category ?? '-',
     },
     {
+      key: 'platform',
+      header: 'Platform',
+      filter: { type: 'select', options: platformOptions, placeholder: 'All platforms' },
+      cell: (p) =>
+        p.platform ? (
+          <span className={`rounded px-2 py-1 text-xs font-medium ${platformBadgeClass(p.platform)}`}>
+            {platformLabel(p.platform)}
+          </span>
+        ) : (
+          '-'
+        ),
+    },
+    {
       key: 'status',
       header: 'Status',
       filter: { type: 'select', options: STATUS_OPTIONS, placeholder: 'All statuses' },
@@ -345,19 +374,27 @@ export default function ProductsPage() {
       )}
 
       <div className={CARD_PAD}>
-        <form onSubmit={save} className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        <form onSubmit={save} className="grid grid-cols-1 gap-3 md:grid-cols-4">
           <input className={INPUT} placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
           <input className={INPUT} placeholder="Category (optional)" value={category} onChange={(e) => setCategory(e.target.value)} />
+          <select className={INPUT} value={platform} onChange={(e) => setPlatform(e.target.value)}>
+            <option value="">Account's default platform</option>
+            {PLATFORM_ORDER.map((value) => (
+              <option key={value} value={value}>
+                {platformLabel(value)}
+              </option>
+            ))}
+          </select>
           <input className={INPUT} inputMode="url" placeholder="Link (e.g. example.com)" value={link} onChange={(e) => setLink(e.target.value)} />
-          <input className={`${INPUT} md:col-span-3`} placeholder="Description (optional)" value={description} onChange={(e) => setDescription(e.target.value)} />
-          <input className={`${INPUT} md:col-span-2`} inputMode="url" placeholder="Image URL (e.g. example.com/pic.jpg) or upload" value={mediaUrl} onChange={(e) => setMediaUrl(e.target.value)} />
+          <input className={`${INPUT} md:col-span-4`} placeholder="Description (optional)" value={description} onChange={(e) => setDescription(e.target.value)} />
+          <input className={`${INPUT} md:col-span-3`} inputMode="url" placeholder="Image URL (e.g. example.com/pic.jpg) or upload" value={mediaUrl} onChange={(e) => setMediaUrl(e.target.value)} />
           <div className="flex items-center gap-2">
             <input type="file" accept="image/*" onChange={(e) => {
               if (e.target.files?.length) setFile(e.target.files[0]);
             }} />
             {file && <span className={`text-xs ${MUTED}`}>{file.name}</span>}
           </div>
-          <div className="flex flex-wrap gap-2 md:col-span-3">
+          <div className="flex flex-wrap gap-2 md:col-span-4">
             <button className={BTN_PRIMARY} disabled={saving || !name}>
               {uploading ? 'Uploading image…' : saving ? 'Saving…' : editingId ? 'Save changes' : 'Add product'}
             </button>

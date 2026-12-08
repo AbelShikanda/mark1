@@ -12,6 +12,8 @@ type Campaign = {
   campaign_type: string;
   product_id: number | null;
   group_id: number | null;
+  target_ids?: number[] | null;
+  collection_ids?: number[] | null;
   batch_ids?: number[] | null;
   client_id: number | null;
   client_ids?: number[] | null;
@@ -35,7 +37,16 @@ type Campaign = {
 };
 
 type Product = { id: number; name: string; status: string; category: string | null };
-type Group = { id: number; name: string; is_my_group: boolean; link: string | null; is_active: boolean };
+type Target = {
+  id: number;
+  name: string;
+  platform: string;
+  kind: string;
+  is_my_group: boolean;
+  link: string | null;
+  is_active: boolean;
+  is_silenced: boolean;
+};
 type Client = { id: number; name: string };
 type LiveRun = {
   id: number;
@@ -53,19 +64,19 @@ type LiveRun = {
     remaining: number;
   };
 };
-type GroupBatch = {
+type TargetCollection = {
   id: number;
   name: string;
   description: string | null;
-  group_ids: number[];
-  group_count: number;
+  target_ids: number[];
+  target_count: number;
   campaign_count: number;
 };
 
 const TYPE_LABELS: Record<string, string> = {
-  product_group: 'Product → groups',
+  product_group: 'Product → targets',
   product_client: 'Product → clients',
-  myGroupLink: 'My group link → groups',
+  myGroupLink: 'My group link → targets',
 };
 
 const STATUS_LABELS: Record<string, string> = {
@@ -90,8 +101,8 @@ const EMPTY = {
   type: 'product_group' as 'product_group' | 'product_client' | 'myGroupLink',
   productId: null as number | null,
   autoProduct: false,
-  groupId: null as number | null,
-  scope: 'single' as 'single' | 'batch' | 'all',
+  targetIds: [] as number[],
+  scope: 'selected' as 'selected' | 'collection' | 'all',
   batchSize: '0',
   scheduledTime: '',
   duration: '60',
@@ -104,22 +115,28 @@ const EMPTY = {
   captureDwellSeconds: '30',
 };
 
-export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId?: number) => void }) {
+export default function CampaignsPage({
+  onOpenLive,
+  platform = 'whatsapp',
+}: {
+  onOpenLive?: (campaignId?: number) => void;
+  platform?: string;
+}) {
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [liveRun, setLiveRun] = useState<LiveRun | null>(null);
   const [liveBusy, setLiveBusy] = useState(false);
   const [products, setProducts] = useState<Product[]>([]);
-  const [groups, setGroups] = useState<Group[]>([]);
-  const [batches, setBatches] = useState<GroupBatch[]>([]);
+  const [targets, setTargets] = useState<Target[]>([]);
+  const [collections, setCollections] = useState<TargetCollection[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
   const [name, setName] = useState(EMPTY.name);
   const [type, setType] = useState(EMPTY.type);
   const [selProd, setSelProd] = useState<number | null>(EMPTY.productId);
   const [autoProduct, setAutoProduct] = useState(EMPTY.autoProduct);
-  const [selGrp, setSelGrp] = useState<number | null>(EMPTY.groupId);
-  const [batchIds, setBatchIds] = useState<number[]>([]);
+  const [selectedTargetIds, setSelectedTargetIds] = useState<number[]>(EMPTY.targetIds);
+  const [collectionIds, setCollectionIds] = useState<number[]>([]);
   const [clientIds, setClientIds] = useState<number[]>([]);
-  const [scope, setScope] = useState<'single' | 'batch' | 'all'>(EMPTY.scope);
+  const [scope, setScope] = useState<'selected' | 'collection' | 'all'>(EMPTY.scope);
   const [batchSize, setBatchSize] = useState(EMPTY.batchSize);
   const [scheduledTime, setScheduledTime] = useState(EMPTY.scheduledTime);
   const [duration, setDuration] = useState(EMPTY.duration);
@@ -141,14 +158,14 @@ export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId
       const [c, p, g, b, cl] = await Promise.all([
         api.get<Campaign[]>('/campaigns'),
         api.get<Product[]>('/products'),
-        api.get<Group[]>('/groups'),
-        api.get<GroupBatch[]>('/group-batches'),
+        api.get<Target[]>('/targets'),
+        api.get<TargetCollection[]>('/target-collections'),
         api.get<Client[]>('/clients'),
       ]);
       setCampaigns(Array.isArray(c.data) ? c.data : []);
       setProducts(Array.isArray(p.data) ? p.data : []);
-      setGroups(Array.isArray(g.data) ? g.data : []);
-      setBatches(Array.isArray(b.data) ? b.data : []);
+      setTargets(Array.isArray(g.data) ? g.data : []);
+      setCollections(Array.isArray(b.data) ? b.data : []);
       setClients(Array.isArray(cl.data) ? cl.data : []);
     } catch (err) {
       setError(getErrorMessage(err));
@@ -199,8 +216,8 @@ export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId
     setType(EMPTY.type);
     setSelProd(EMPTY.productId);
     setAutoProduct(EMPTY.autoProduct);
-    setSelGrp(EMPTY.groupId);
-    setBatchIds([]);
+    setSelectedTargetIds(EMPTY.targetIds);
+    setCollectionIds([]);
     setClientIds([]);
     setScope(EMPTY.scope);
     setBatchSize(EMPTY.batchSize);
@@ -222,15 +239,31 @@ export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId
     setType(c.campaign_type as typeof type);
     setSelProd(c.product_id);
     setAutoProduct(Boolean(c.auto_product));
-    setSelGrp(c.group_id);
-    setBatchIds(Array.isArray(c.batch_ids) ? c.batch_ids : []);
+    const campaignTargets = c.target_ids && c.target_ids.length
+      ? c.target_ids
+      : c.group_id
+        ? [c.group_id]
+        : [];
+    setSelectedTargetIds(campaignTargets);
+    setCollectionIds(
+      Array.isArray(c.collection_ids) && c.collection_ids.length
+        ? c.collection_ids
+        : Array.isArray(c.batch_ids)
+          ? c.batch_ids
+          : [],
+    );
     const ids = c.client_ids && c.client_ids.length
       ? c.client_ids
       : c.client_id
         ? [c.client_id]
         : [];
     setClientIds(ids);
-    setScope((c.target_scope as 'single' | 'batch' | 'all') || 'single');
+    const savedScope = c.target_scope === 'single'
+      ? 'selected'
+      : c.target_scope === 'batch'
+        ? 'collection'
+        : (c.target_scope as 'selected' | 'collection' | 'all') || 'selected';
+    setScope(savedScope);
     setBatchSize(String(c.batch_size ?? 0));
     setScheduledTime((c.scheduled_time ?? '').replace(' ', 'T').slice(0, 16));
     setDuration(String(c.duration_minutes ?? 60));
@@ -250,15 +283,15 @@ export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId
     e.preventDefault();
     setError(null);
     setNotice(null);
-    if (type === 'product_group' && scope === 'single' && !selGrp) {
-      setError('Select a group, or choose “All groups”.');
+    if (type === 'product_group' && scope === 'selected' && selectedTargetIds.length === 0) {
+      setError('Select at least one target, or choose “All targets”.');
       return;
     }
-    if (type === 'product_group' && scope === 'batch' && batchIds.length === 0) {
-      setError('Select at least one group batch.');
+    if (type === 'product_group' && scope === 'collection' && collectionIds.length === 0) {
+      setError('Select at least one target collection.');
       return;
     }
-    if (type === 'product_client' && scope === 'single' && clientIds.length === 0) {
+    if (type === 'product_client' && scope === 'selected' && clientIds.length === 0) {
       setError('Select at least one client, or choose “All clients”.');
       return;
     }
@@ -275,9 +308,13 @@ export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId
       name,
       campaign_type: type,
       product_id: type === 'myGroupLink' || autoProduct ? null : selProd,
-      group_id: type === 'product_group' && scope === 'single' ? selGrp : null,
-      batch_ids: type === 'product_group' && scope === 'batch' ? batchIds : [],
-      client_id: type === 'product_client' && scope === 'single' && clientIds.length === 1 ? clientIds[0] : null,
+      group_id: type === 'product_group' && scope === 'selected' && selectedTargetIds.length === 1
+        ? selectedTargetIds[0]
+        : null,
+      target_ids: type === 'product_group' && scope === 'selected' ? selectedTargetIds : [],
+      collection_ids: type === 'product_group' && scope === 'collection' ? collectionIds : [],
+      batch_ids: type === 'product_group' && scope === 'collection' ? collectionIds : [],
+      client_id: type === 'product_client' && scope === 'selected' && clientIds.length === 1 ? clientIds[0] : null,
       client_ids: type === 'product_client' ? clientIds : [],
       my_group_link: null,
       scheduled_time: scheduledTime || null,
@@ -369,37 +406,50 @@ export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId
     }
   };
 
-  const myGroupsWithLinks = groups.filter((g) => g.is_my_group && g.link && g.link.trim());
-
+  const eligibleTargets = targets.filter((target) => target.platform === platform);
+  const myTargetsWithLinks = eligibleTargets.filter(
+    (target) => target.is_my_group && target.link && target.link.trim(),
+  );
   const changeType = (value: typeof type) => {
     setType(value);
-    // "batch" only exists for product_group scopes; other kinds fall back to
-    // their existing single/all choices.
-    if (value !== 'product_group' && scope === 'batch') setScope('single');
+    // Collections only exist for product_group scopes; other kinds fall back
+    // to their existing selected/all choices.
+    if (value !== 'product_group' && scope === 'collection') setScope('selected');
   };
 
   const toggleClient = (id: number) => {
     setClientIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const toggleBatch = (id: number) => {
-    setBatchIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  const toggleCollection = (id: number) => {
+    setCollectionIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const selectedBatchGroupCount = new Set(
-    batches
-      .filter((b) => batchIds.includes(b.id))
-      .flatMap((b) => b.group_ids ?? []),
+  const toggleTarget = (id: number) => {
+    setSelectedTargetIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const selectedCollectionTargetCount = new Set(
+    collections
+      .filter((collection) => collectionIds.includes(collection.id))
+      .flatMap((collection) => collection.target_ids ?? []),
   ).size;
 
   const campaignTargetText = (campaign: Campaign): string => {
-    const campaignBatches = batches.filter((batch) => (campaign.batch_ids ?? []).includes(batch.id));
+    const campaignCollections = collections.filter((collection) =>
+      (campaign.collection_ids ?? campaign.batch_ids ?? []).includes(collection.id),
+    );
     if (campaign.campaign_type === 'product_group') {
-      if (campaign.target_scope === 'batch') {
-        return `${campaignBatches.map((batch) => batch.name).join(', ')} ${campaignBatches.length} batch(es)`;
+      if (campaign.target_scope === 'batch' || campaign.target_scope === 'collection') {
+        return `${campaignCollections.map((collection) => collection.name).join(', ')} ${campaignCollections.length} collection(s)`;
       }
-      if (campaign.target_scope === 'all') return 'All groups';
-      return groups.find((group) => group.id === campaign.group_id)?.name ?? '';
+      if (campaign.target_scope === 'all') return 'All targets';
+      const ids = campaign.target_ids && campaign.target_ids.length
+        ? campaign.target_ids
+        : campaign.group_id
+          ? [campaign.group_id]
+          : [];
+      return ids.map((id) => targets.find((target) => target.id === id)?.name ?? `#${id}`).join(', ');
     }
     if (campaign.campaign_type === 'product_client') {
       if (campaign.target_scope === 'all') return 'All clients';
@@ -410,7 +460,7 @@ export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId
           : [];
       return ids.map((id) => clients.find((client) => client.id === id)?.name ?? `#${id}`).join(', ');
     }
-    return 'Non-core groups';
+    return 'Non-core targets';
   };
 
   const typeOptions = Object.entries(TYPE_LABELS).map(([value, label]) => ({ value, label }));
@@ -465,7 +515,7 @@ export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId
             <div className="text-xs text-slate-500 dark:text-[#a3a3a3]">{TYPE_LABELS[campaign.campaign_type] ?? campaign.campaign_type}</div>
             <div className="text-xs text-slate-500 dark:text-[#a3a3a3]">
               {campaign.campaign_type === 'myGroupLink'
-                ? 'My groups with links'
+                ? 'My targets with links'
                 : campaign.auto_product
                   ? 'Auto product (equitable by category)'
                   : `Product: ${product?.name ?? '—'}`}
@@ -487,14 +537,23 @@ export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId
       filter: { type: 'text', placeholder: 'Filter target' },
       cellClassName: 'text-xs text-slate-600 dark:text-[#d4d4d4]',
       cell: (campaign) => {
-        const campaignBatches = batches.filter((batch) => (campaign.batch_ids ?? []).includes(batch.id));
-        const campaignBatchGroupCount = new Set(campaignBatches.flatMap((batch) => batch.group_ids ?? [])).size;
+        const campaignCollections = collections.filter((collection) =>
+          (campaign.collection_ids ?? campaign.batch_ids ?? []).includes(collection.id),
+        );
+        const campaignCollectionTargetCount = new Set(
+          campaignCollections.flatMap((collection) => collection.target_ids ?? []),
+        ).size;
         if (campaign.campaign_type === 'product_group') {
-          if (campaign.target_scope === 'batch') {
-            return `${campaignBatches.map((batch) => batch.name).join(', ') || `${campaignBatches.length} batch(es)`} — ${campaignBatchGroupCount} groups from ${campaignBatches.length} batches${campaign.batch_size ? ` (${campaign.batch_size}/run)` : ''}`;
+          if (campaign.target_scope === 'batch' || campaign.target_scope === 'collection') {
+            return `${campaignCollections.map((collection) => collection.name).join(', ') || `${campaignCollections.length} collection(s)`} — ${campaignCollectionTargetCount} targets from ${campaignCollections.length} collection(s)${campaign.batch_size ? ` (${campaign.batch_size}/run)` : ''}`;
           }
-          if (campaign.target_scope === 'all') return `All groups${campaign.batch_size ? ` (${campaign.batch_size}/run)` : ''}`;
-          return groups.find((group) => group.id === campaign.group_id)?.name ?? '—';
+          if (campaign.target_scope === 'all') return `All targets${campaign.batch_size ? ` (${campaign.batch_size}/run)` : ''}`;
+          const ids = campaign.target_ids && campaign.target_ids.length
+            ? campaign.target_ids
+            : campaign.group_id
+              ? [campaign.group_id]
+              : [];
+          return ids.map((id) => targets.find((target) => target.id === id)?.name ?? `#${id}`).join(', ') || '—';
         }
         if (campaign.campaign_type === 'product_client') {
           if (campaign.target_scope === 'all') return `All clients${campaign.batch_size ? ` (${campaign.batch_size}/run)` : ''}`;
@@ -502,7 +561,7 @@ export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId
             ? campaign.client_ids.map((id) => clients.find((client) => client.id === id)?.name ?? `#${id}`).join(', ')
             : '—';
         }
-        return 'Non-core groups';
+        return 'Non-core targets';
       },
     },
     {
@@ -599,13 +658,13 @@ export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId
         <form onSubmit={save} className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <input className={INPUT} placeholder="Campaign name" value={name} onChange={(e) => setName(e.target.value)} />
           <select className={INPUT} value={type} onChange={(e) => changeType(e.target.value as typeof type)}>
-            <option value="product_group">Product → groups</option>
+            <option value="product_group">Product → targets</option>
             <option value="product_client">Product → clients</option>
-            <option value="myGroupLink">My group link → groups</option>
+            <option value="myGroupLink">My group link → targets</option>
           </select>
           {type === 'myGroupLink' ? (
             <div className="rounded border border-slate-200 px-3 py-2 text-xs text-slate-600 dark:border-[#222] dark:bg-[#161616] dark:text-[#d4d4d4]">
-              Uses only “My groups” that have a link ({myGroupsWithLinks.length} ready). Core groups are skipped as targets.
+              Uses only “My targets” that have a link ({myTargetsWithLinks.length} ready). Core targets are skipped as destinations.
             </div>
           ) : (
             <div className="flex items-center gap-3 rounded border border-slate-200 px-3 py-2 text-sm dark:border-[#222]">
@@ -631,55 +690,82 @@ export default function CampaignsPage({ onOpenLive }: { onOpenLive?: (campaignId
 
           {type === 'product_group' && (
             <>
-              <select className={INPUT} value={scope} onChange={(e) => setScope(e.target.value as 'single' | 'batch' | 'all')}>
-                <option value="single">Single group</option>
-                <option value="batch">Group batch(es)</option>
-                <option value="all">All groups (batched, no repeats)</option>
+              <select className={INPUT} value={scope} onChange={(e) => setScope(e.target.value as 'selected' | 'collection' | 'all')}>
+                <option value="selected">Selected targets</option>
+                <option value="collection">Target collections</option>
+                <option value="all">All targets (batched, no repeats)</option>
               </select>
-              {scope === 'single' ? (
-                <select className={INPUT} value={selGrp ?? ''} onChange={(e) => setSelGrp(e.target.value ? Number(e.target.value) : null)}>
-                  <option value="">Select group</option>
-                  {groups.filter((g) => g.is_active !== false).map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
-                </select>
-              ) : scope === 'batch' ? (
+              {scope === 'selected' ? (
                 <div className="space-y-2 rounded border border-slate-200 p-3 dark:border-[#222] md:col-span-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-[#a3a3a3]">
-                    <span>Select one or more batches ({batchIds.length} selected)</span>
-                    <span className="font-medium text-slate-700 dark:text-[#e5e5e5]">{selectedBatchGroupCount} unique group(s)</span>
+                    <span>Choose one or more targets ({selectedTargetIds.length} selected)</span>
+                    <div className="flex gap-2">
+                      <button type="button" className="text-indigo-600 hover:underline dark:text-indigo-400" onClick={() => setSelectedTargetIds(eligibleTargets.map((target) => target.id))}>All</button>
+                      <button type="button" className="text-slate-500 hover:underline dark:text-[#a3a3a3]" onClick={() => setSelectedTargetIds([])}>Clear</button>
+                    </div>
                   </div>
-                  {batches.length === 0 ? (
-                    <div className="text-xs text-slate-400 dark:text-[#737373]">Create group batches on the Groups page.</div>
+                  <div className="max-h-40 overflow-y-auto rounded border border-slate-100 p-1 dark:border-[#222]">
+                    {eligibleTargets.length === 0 && <div className="text-xs text-slate-400 dark:text-[#737373]">No {platform} targets yet. Add them on the Targets page.</div>}
+                    {eligibleTargets.map((target) => (
+                      <label key={target.id} className="flex items-center justify-between gap-2 rounded px-1 py-0.5 text-sm hover:bg-slate-50 dark:hover:bg-[#161616]">
+                        <span className="flex items-center gap-2">
+                          <input type="checkbox" checked={selectedTargetIds.includes(target.id)} onChange={() => toggleTarget(target.id)} />
+                          <span>{target.name}</span>
+                        </span>
+                        <span className="flex items-center gap-1 text-xs text-slate-500 dark:text-[#a3a3a3]">
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 capitalize dark:bg-[#111]">{target.platform} · {target.kind}</span>
+                          {target.is_silenced && <span className="text-red-600 dark:text-red-400">Silenced</span>}
+                          {target.is_active === false && <span className="text-red-600 dark:text-red-400">Disabled</span>}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                  {selectedTargetIds.length > 1 && (
+                    <label className="block text-xs text-slate-500 dark:text-[#a3a3a3]">
+                      Targets per batch (0 = all at once)
+                      <input className={`${INPUT} mt-1 w-full`} type="number" min="0" value={batchSize} onChange={(e) => setBatchSize(e.target.value)} />
+                    </label>
+                  )}
+                </div>
+              ) : scope === 'collection' ? (
+                <div className="space-y-2 rounded border border-slate-200 p-3 dark:border-[#222] md:col-span-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-[#a3a3a3]">
+                    <span>Select one or more collections ({collectionIds.length} selected)</span>
+                    <span className="font-medium text-slate-700 dark:text-[#e5e5e5]">{selectedCollectionTargetCount} unique target(s)</span>
+                  </div>
+                  {collections.length === 0 ? (
+                    <div className="text-xs text-slate-400 dark:text-[#737373]">Create target collections on the Targets page.</div>
                   ) : (
                     <div className="max-h-40 overflow-y-auto rounded border border-slate-100 p-1 dark:border-[#222]">
-                      {batches.map((batch) => (
-                        <label key={batch.id} className="flex items-center justify-between gap-2 rounded px-1 py-0.5 text-sm hover:bg-slate-50 dark:hover:bg-[#161616]">
+                      {collections.map((collection) => (
+                        <label key={collection.id} className="flex items-center justify-between gap-2 rounded px-1 py-0.5 text-sm hover:bg-slate-50 dark:hover:bg-[#161616]">
                           <span className="flex items-center gap-2">
-                            <input type="checkbox" checked={batchIds.includes(batch.id)} onChange={() => toggleBatch(batch.id)} />
-                            <span>{batch.name}</span>
+                            <input type="checkbox" checked={collectionIds.includes(collection.id)} onChange={() => toggleCollection(collection.id)} />
+                            <span>{collection.name}</span>
                           </span>
-                          <span className="text-xs text-slate-500 dark:text-[#a3a3a3]">{batch.group_count} group(s)</span>
+                          <span className="text-xs text-slate-500 dark:text-[#a3a3a3]">{collection.target_count} target(s)</span>
                         </label>
                       ))}
                     </div>
                   )}
                   <label className="block text-xs text-slate-500 dark:text-[#a3a3a3]">
-                    Groups per batch (0 = all at once)
+                    Targets per batch (0 = all at once)
                     <input className={`${INPUT} mt-1 w-full`} type="number" min="0" value={batchSize} onChange={(e) => setBatchSize(e.target.value)} />
                   </label>
                 </div>
               ) : (
-                <input className={INPUT} type="number" min="0" placeholder="Groups per batch (0 = all at once)" value={batchSize} onChange={(e) => setBatchSize(e.target.value)} />
+                <input className={INPUT} type="number" min="0" placeholder="Targets per batch (0 = all at once)" value={batchSize} onChange={(e) => setBatchSize(e.target.value)} />
               )}
             </>
           )}
 
           {type === 'product_client' && (
             <>
-              <select className={INPUT} value={scope} onChange={(e) => setScope(e.target.value as 'single' | 'all')}>
-                <option value="single">Selected clients</option>
+              <select className={INPUT} value={scope} onChange={(e) => setScope(e.target.value as 'selected' | 'all')}>
+                <option value="selected">Selected clients</option>
                 <option value="all">All clients (batched)</option>
               </select>
-              {scope === 'single' ? (
+              {scope === 'selected' ? (
                 <div className="rounded border border-slate-200 p-2 dark:border-[#222] md:col-span-2">
                   <div className="mb-1 flex items-center justify-between text-xs text-slate-500 dark:text-[#a3a3a3]">
                     <span>Choose one or more clients ({clientIds.length} selected)</span>
