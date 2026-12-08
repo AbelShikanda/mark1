@@ -1,11 +1,16 @@
 """Idempotent product seeder.
 
-Reads the adoption exports in ``backend/adopt/products/*.json`` (or paths given
-on the command line) and imports them as products.
+By default it reads ``backend/seed_data/products.json``, a snapshot of the
+catalog as it exists in the live database. You can still pass adoption exports
+from ``backend/adopt/products/*.json`` explicitly.
 
 Mapping rules
 -------------
-- ``link`` is the source ``url``; candidates with a non-http(s) link are skipped.
+- The catalog snapshot preserves ``name``, ``description``, ``media_url``,
+  ``link``, ``category``, ``status``, ``posted_at``, ``last_posted_at`` and
+  ``platform`` exactly.
+- For legacy adoption exports, ``link`` is the source ``url``; candidates with a
+  non-http(s) link are skipped.
 - WhatsApp products keep their ``product_name`` verbatim and use the category
   ``whatsapp``. A source status of ``posted`` becomes ``isPosted`` (with
   ``posted_at``/``last_posted_at`` taken from ``posted_date`` + ``posted_time``);
@@ -16,14 +21,15 @@ Mapping rules
   source "posted" flag describes Instagram, not WhatsApp. Pass
   ``--preserve-status`` to keep the source status instead.
 - ``description`` is ``None`` unless an Instagram caption is present.
-- ``media_url`` is always ``None``; the source page URL is not media.
+- ``media_url`` is always ``None`` for legacy exports; the source page URL is
+  not media.
 - ``scheduled_date`` / ``scheduled_time`` are ignored: campaigns own scheduling.
 
-Deduplication is by exact link (no query/trailing-slash normalisation). Existing
-products are never overwritten: only blank ``name``, ``description``,
-``category`` and ``media_url`` fields are filled in. Products absent from the
-source files are never deleted, so re-running is safe and deleted rows stay
-deleted.
+Deduplication is by exact link for legacy exports and by link plus name for the
+catalog snapshot (no query/trailing-slash normalisation). Existing products are
+never overwritten: only blank ``name``, ``description``, ``category`` and
+``media_url`` fields are filled in. Products absent from the source files are
+never deleted, so re-running is safe and deleted rows stay deleted.
 """
 
 from __future__ import annotations
@@ -34,18 +40,21 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import scope as app_scope
 from db_logic import get_conn, init_db, log
 
 BACKEND_DIR = Path(__file__).resolve().parent
-DEFAULT_SEED_DIR = BACKEND_DIR / "adopt" / "products"
+DEFAULT_SEED_DIR = BACKEND_DIR / "seed_data"
 
 WHATSAPP = "whatsapp"
 INSTAGRAM = "instagram"
+CATALOG = "catalog"
 
 INSERT_SQL = (
     "INSERT INTO products "
-    "(name, description, media_url, link, category, status, posted_at, last_posted_at, updated_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))"
+    "(name, description, media_url, link, category, status, posted_at, last_posted_at, "
+    "platform, workspace_id, account_id, updated_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))"
 )
 
 
@@ -75,6 +84,8 @@ def _posted_at(item: Dict[str, Any]) -> Optional[str]:
 
 
 def _source_kind(path: Path, data: Dict[str, Any]) -> Optional[str]:
+    if isinstance(data.get("catalog"), list):
+        return CATALOG
     if isinstance(data.get("products"), list):
         return WHATSAPP
     if isinstance(data.get("reels"), list):
@@ -96,6 +107,8 @@ def load_source(path: Path) -> Tuple[Optional[str], Dict[str, Any]]:
 
 def _source_items(kind: str, data: Dict[str, Any]) -> List[Tuple[Dict[str, Any], str]]:
     """Return ``(item, media_type)`` pairs for a source document."""
+    if kind == CATALOG:
+        return [(item, CATALOG) for item in data.get("catalog") or []]
     if kind == WHATSAPP:
         return [(item, WHATSAPP) for item in data.get("products") or []]
     items: List[Tuple[Dict[str, Any], str]] = []
@@ -116,6 +129,26 @@ def _build_candidate(
     preserve_status: bool,
     all_pending: bool,
 ) -> Optional[Dict[str, Any]]:
+    if kind == CATALOG:
+        link = _text(item.get("link"))
+        name = _text(item.get("name"))
+        if not name or not link:
+            return None
+        status = "isNotPosted" if all_pending else (_text(item.get("status")) or "isNotPosted")
+        posted_at = None if all_pending else item.get("posted_at")
+        return {
+            "name": name,
+            "description": item.get("description"),
+            "media_url": item.get("media_url"),
+            "link": link,
+            "category": _text(item.get("category")) or WHATSAPP,
+            "status": status,
+            "posted_at": posted_at,
+            "last_posted_at": None if all_pending else (item.get("last_posted_at") or posted_at),
+            "platform": _text(item.get("platform")) or WHATSAPP,
+            "source": source_name,
+        }
+
     link = _text(item.get("url"))
     item_id = _text(item.get("id"))
 
@@ -153,6 +186,7 @@ def _build_candidate(
         "status": status,
         "posted_at": posted_at,
         "last_posted_at": posted_at,
+        "platform": WHATSAPP,
         "source": source_name,
     }
 
@@ -170,7 +204,7 @@ def collect_products(
     candidates: List[Dict[str, Any]] = []
     warnings: List[str] = []
     per_source: Dict[str, Dict[str, int]] = {}
-    seen_links: set[str] = set()
+    seen_keys: set[Tuple[str, str]] = set()
 
     for path, kind, data in sources:
         source_name = path.name
@@ -185,13 +219,17 @@ def collect_products(
             if not isinstance(item, dict):
                 stats["skipped"] += 1
                 continue
-            link = _text(item.get("url"))
-            label = _text(item.get("id")) or link or "?"
+            link = _text(item.get("url") or item.get("link"))
+            label = _text(item.get("id") or item.get("name")) or link or "?"
             if not _is_http_link(link):
                 warnings.append(f"{source_name}: skipped {label} with invalid link {link!r}")
                 stats["skipped"] += 1
                 continue
-            if link in seen_links:
+            dedupe_key = (
+                link,
+                _text(item.get("id")) or _text(item.get("name")) if kind == CATALOG else "",
+            )
+            if dedupe_key in seen_keys:
                 warnings.append(f"{source_name}: skipped duplicate link {link}")
                 stats["skipped"] += 1
                 continue
@@ -210,18 +248,24 @@ def collect_products(
             if candidate is None:
                 stats["skipped"] += 1
                 continue
-            seen_links.add(link)
+            seen_keys.add(dedupe_key)
+            candidate["kind"] = kind
             candidates.append(candidate)
             stats["candidates"] += 1
 
     return candidates, warnings, per_source
 
 
-def _existing_by_link(conn) -> Dict[str, Any]:
-    rows = conn.execute("SELECT * FROM products WHERE link IS NOT NULL").fetchall()
-    existing: Dict[str, Any] = {}
+def _existing_products(conn, account_id: int) -> Dict[Tuple[str, str], Any]:
+    rows = conn.execute(
+        "SELECT * FROM products "
+        "WHERE link IS NOT NULL AND COALESCE(account_id, ?) = ?",
+        (app_scope.DEFAULT_ACCOUNT_ID, account_id),
+    ).fetchall()
+    existing: Dict[Tuple[str, str], Any] = {}
     for row in rows:
-        existing.setdefault(row["link"], row)
+        existing.setdefault((row["link"], ""), row)
+        existing.setdefault((row["link"], row["name"] or ""), row)
     return existing
 
 
@@ -246,18 +290,28 @@ def seed_products(
     dry_run: bool = False,
     preserve_status: bool = False,
     all_pending: bool = False,
+    workspace_id: Optional[int] = None,
+    account_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Import product candidates and return a summary dictionary.
 
     ``dry_run`` reports what would happen but writes nothing (no products, no
-    logs). Re-running is idempotent: products are matched by exact link.
+    logs). Re-running is idempotent: products are matched by exact link inside
+    the active account/workspace, so two accounts can hold the same product.
     """
+    active = (
+        app_scope.resolve_scope(workspace_id=workspace_id, account_id=account_id)
+        if workspace_id is not None or account_id is not None
+        else app_scope.current_scope()
+    )
     files = _resolve_paths(paths)
     explicit_paths = bool(paths)
     summary: Dict[str, Any] = {
         "dry_run": bool(dry_run),
         "preserve_status": bool(preserve_status),
         "all_pending": bool(all_pending),
+        "workspace_id": active.workspace_id,
+        "account_id": active.account_id,
         "inserted": 0,
         "updated": 0,
         "skipped": 0,
@@ -294,15 +348,17 @@ def seed_products(
 
     skipped = sum(stats["skipped"] for stats in per_source.values())
     conn = get_conn()
+    token = app_scope.set_scope(active)
     try:
-        existing = _existing_by_link(conn)
+        existing = _existing_products(conn, active.account_id)
 
         for candidate in candidates:
             source_stats = per_source[candidate["source"]]
             for key in ("inserted", "updated", "would_insert", "would_update", "unchanged"):
                 source_stats.setdefault(key, 0)
 
-            row = existing.get(candidate["link"])
+            lookup_name = candidate["name"] if candidate.get("kind") == CATALOG else ""
+            row = existing.get((candidate["link"], lookup_name))
             if row is None:
                 summary["would_insert"] += 1
                 source_stats["would_insert"] += 1
@@ -318,6 +374,9 @@ def seed_products(
                             candidate["status"],
                             candidate["posted_at"],
                             candidate["last_posted_at"],
+                            candidate["platform"],
+                            active.workspace_id,
+                            active.account_id,
                         ),
                     )
                     source_stats["inserted"] += 1
@@ -364,26 +423,29 @@ def seed_products(
         # seeder's meaning of "nothing needed doing".
         summary["skipped"] = skipped
 
-    if not dry_run:
-        for warning in summary["warnings"]:
-            log("warning", warning, "seeder")
-        log(
-            "info",
-            "product seed: "
-            f"{summary['inserted']} inserted, {summary['updated']} updated, "
-            f"{summary['skipped']} skipped, {summary['total']} candidates",
-            "seeder",
-        )
-        for name, stats in summary["sources"].items():
+    try:
+        if not dry_run:
+            for warning in summary["warnings"]:
+                log("warning", warning, "seeder")
             log(
                 "info",
-                f"product seed {name}: "
-                f"{stats.get('candidates', 0)} candidates, "
-                f"{stats.get('inserted', 0)} inserted, "
-                f"{stats.get('updated', 0)} updated, "
-                f"{stats.get('unchanged', 0)} unchanged",
+                "product seed: "
+                f"{summary['inserted']} inserted, {summary['updated']} updated, "
+                f"{summary['skipped']} skipped, {summary['total']} candidates",
                 "seeder",
             )
+            for name, stats in summary["sources"].items():
+                log(
+                    "info",
+                    f"product seed {name}: "
+                    f"{stats.get('candidates', 0)} candidates, "
+                    f"{stats.get('inserted', 0)} inserted, "
+                    f"{stats.get('updated', 0)} updated, "
+                    f"{stats.get('unchanged', 0)} unchanged",
+                    "seeder",
+                )
+    finally:
+        app_scope.reset_scope(token)
 
     return summary
 
@@ -416,7 +478,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "paths",
         nargs="*",
-        help="JSON files or directories (default: backend/adopt/products/*.json)",
+        help="JSON files or directories (default: backend/seed_data/products.json)",
     )
     parser.add_argument("--dry-run", action="store_true", help="report without writing anything")
     parser.add_argument(
