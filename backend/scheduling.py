@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Optional, Tuple
 
 from db_logic import get_conn
+import scope as app_scope
 
 FMT = "%Y-%m-%d %H:%M"
 FREQUENCIES = {"daily", "weekly", "monthly"}
@@ -129,8 +130,11 @@ def find_next_free_slot(
     duration = max(5, int(duration_minutes or 60))
     candidate = max(wanted_start, now_minute())
     conn = get_conn()
-    params: list[Any] = []
-    sql = "SELECT campaign_id, start_time, end_time FROM schedules WHERE status = 'active'"
+    params: list[Any] = [app_scope.current_scope().account_id]
+    sql = (
+        "SELECT campaign_id, start_time, end_time FROM schedules "
+        "WHERE status = 'active' AND COALESCE(account_id, 1) = ?"
+    )
     if exclude_campaign_id is not None:
         sql += " AND campaign_id != ?"
         params.append(exclude_campaign_id)
@@ -177,11 +181,19 @@ def _write_schedule(cid: int, next_run: Optional[str], duration_minutes: int = 6
             conn.close()
             return None
         end = fmt_dt(start + timedelta(minutes=max(5, int(duration_minutes or 60))))
+        owner = conn.execute(
+            "SELECT COALESCE(workspace_id, 1) AS workspace_id, "
+            "COALESCE(account_id, 1) AS account_id FROM campaigns WHERE id = ?",
+            (cid,),
+        ).fetchone()
+        wid = int(owner["workspace_id"]) if owner else app_scope.current_scope().workspace_id
+        aid = int(owner["account_id"]) if owner else app_scope.current_scope().account_id
         conn.execute("UPDATE campaigns SET next_run_at = ? WHERE id = ?", (fmt_dt(start), cid))
         conn.execute("DELETE FROM schedules WHERE campaign_id = ?", (cid,))
         conn.execute(
-            "INSERT INTO schedules (campaign_id, start_time, end_time, status) VALUES (?, ?, ?, 'active')",
-            (cid, fmt_dt(start), end),
+            "INSERT INTO schedules (campaign_id, start_time, end_time, status, workspace_id, account_id) "
+            "VALUES (?, ?, ?, 'active', ?, ?)",
+            (cid, fmt_dt(start), end, wid, aid),
         )
     else:
         conn.execute("UPDATE campaigns SET next_run_at = NULL WHERE id = ?", (cid,))
@@ -274,8 +286,9 @@ def _product_has_scheduled_campaign(product_id: int) -> bool:
     row = conn.execute(
         "SELECT COUNT(*) AS c FROM campaigns "
         "WHERE product_id = ? AND auto_product = 0 AND next_run_at IS NOT NULL "
+        "AND COALESCE(account_id, 1) = ? "
         "AND status IN ('isScheduledFor', 'isBusy', 'isRunning')",
-        (product_id,),
+        (product_id, app_scope.current_scope().account_id),
     ).fetchone()
     conn.close()
     return bool(row and row["c"])
@@ -296,8 +309,8 @@ def set_campaign_pending_product(cid: int) -> None:
     conn = get_conn()
     conn.execute(
         "UPDATE products SET status = 'isPending', updated_at = datetime('now') "
-        "WHERE id = ? AND status = 'isNotPosted'",
-        (row["product_id"],),
+        "WHERE id = ? AND status = 'isNotPosted' AND COALESCE(account_id, 1) = ?",
+        (row["product_id"], app_scope.current_scope().account_id),
     )
     conn.commit()
     conn.close()
@@ -311,8 +324,8 @@ def clear_pending_if_unused(product_id: Optional[int]) -> None:
     conn = get_conn()
     conn.execute(
         "UPDATE products SET status = 'isNotPosted', updated_at = datetime('now') "
-        "WHERE id = ? AND status = 'isPending'",
-        (product_id,),
+        "WHERE id = ? AND status = 'isPending' AND COALESCE(account_id, 1) = ?",
+        (product_id, app_scope.current_scope().account_id),
     )
     conn.commit()
     conn.close()
@@ -321,7 +334,10 @@ def clear_pending_if_unused(product_id: Optional[int]) -> None:
 def refresh_pending_products() -> None:
     """Keep isPending in sync with scheduled campaigns; drop stale pending flags."""
     conn = get_conn()
-    pending = conn.execute("SELECT id FROM products WHERE status = 'isPending'").fetchall()
+    pending = conn.execute(
+        "SELECT id FROM products WHERE status = 'isPending' AND COALESCE(account_id, 1) = ?",
+        (app_scope.current_scope().account_id,),
+    ).fetchall()
     conn.close()
     for row in pending:
         clear_pending_if_unused(row["id"])

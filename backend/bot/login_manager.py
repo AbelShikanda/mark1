@@ -191,8 +191,10 @@ def popup_button_is_safe(label: str) -> bool:
 
 
 class WhatsAppBot:
-    def __init__(self, headless: bool = False):
+    def __init__(self, headless: bool = False, session_dir: Optional[str] = None):
         self.headless = headless
+        self.session_dir = str(session_dir or SESSION_DIR)
+        Path(self.session_dir).mkdir(parents=True, exist_ok=True)
         self.page = None
         self._pw = None
         self._browser = None
@@ -216,7 +218,7 @@ class WhatsAppBot:
         log("info", "[session] browser launch start", "poster")
         self._pw = sync_playwright().start()
         self._browser = self._pw.chromium.launch_persistent_context(
-            user_data_dir=str(SESSION_DIR),
+            user_data_dir=self.session_dir,
             headless=self.headless,
             args=[
                 "--disable-blink-features=AutomationControlled",

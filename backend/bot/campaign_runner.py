@@ -34,6 +34,9 @@ from config import (
     SESSION_DIR,
 )
 from db_logic import get_conn, log
+import scope as app_scope
+from platforms import get_adapter
+from platforms.mock import x_credit_estimate
 from scheduling import (
     advance_after_run,
     clear_pending_if_unused,
@@ -48,21 +51,46 @@ from .live_state import get_connection_state, update_connection_state
 from .login_manager import WhatsAppBot
 from .poster import post_product, post_text
 
+_bots: Dict[int, WhatsAppBot] = {}
+# Legacy single-account alias. Existing callers/tests poke ``runner._bot``
+# directly; keep it mirroring the default account's browser.
 _bot: Optional[WhatsAppBot] = None
 _bot_lock = threading.Lock()
 _cancel_lock = threading.Lock()
 _cancel_events: Dict[int, threading.Event] = {}
 
 
+def _lookup_bot(account_id: int) -> Optional[WhatsAppBot]:
+    bot = _bots.get(account_id)
+    if bot is None and account_id == app_scope.DEFAULT_ACCOUNT_ID:
+        bot = _bot
+    return bot
+
+
+def _active_scope(account_id: Optional[int] = None):
+    if account_id is not None:
+        return app_scope.resolve_scope(account_id=account_id)
+    return app_scope.current_scope()
+
+
+def _session_dir(account_id: Optional[int] = None) -> "Path":
+    from pathlib import Path
+
+    active = _active_scope(account_id)
+    path = Path(active.session_dir or SESSION_DIR)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 # ── bot lifecycle ───────────────────────────────────────────────────────
 
 
-def _force_kill_browser_processes_linux() -> int:
+def _force_kill_browser_processes_linux(session_dir: "Path") -> int:
     """Linux branch: SIGKILL Chromium/headless_shell processes using our profile."""
     killed = 0
     try:
         out = subprocess.run(
-            ["pgrep", "-f", "whatsapp_session"],
+            ["pgrep", "-f", str(session_dir)],
             capture_output=True, text=True, timeout=15,
         ).stdout
     except Exception as exc:
@@ -88,18 +116,19 @@ def _force_kill_browser_processes_linux() -> int:
     return killed
 
 
-def force_kill_browser_processes() -> int:
-    """Hard-kill Chromium/headless_shell processes for this app's profile.
+def force_kill_browser_processes(account_id: Optional[int] = None) -> int:
+    """Hard-kill Chromium/headless_shell processes for one account profile.
 
     A graceful Playwright ``context.close()`` can hang indefinitely while a
-    page is mid-navigation, so the Stop button must not depend on it: match
-    browser processes whose command line references our WhatsApp profile
-    directory and taskkill them immediately.
+    page is mid-navigation, so the Stop button must not depend on it. The match
+    uses the full per-account session path: stopping account A can never kill
+    account B's browser, even when both paths contain ``whatsapp_session``.
     """
-    marker = str(SESSION_DIR).lower().replace("\\", "/")
+    profile_dir = _session_dir(account_id)
+    marker = str(profile_dir).lower().replace("\\", "/")
 
     if sys.platform.startswith("linux"):
-        return _force_kill_browser_processes_linux()
+        return _force_kill_browser_processes_linux(profile_dir)
 
     ps = (
         "Get-CimInstance Win32_Process | "
@@ -122,7 +151,7 @@ def force_kill_browser_processes() -> int:
         if not pid_s.isdigit() or int(pid_s) in seen:
             continue
         cmd_norm = (cmdline or "").lower().replace("\\", "/")
-        if "whatsapp_session" not in cmd_norm and marker not in cmd_norm:
+        if marker not in cmd_norm:
             continue
         seen.add(int(pid_s))
         try:
@@ -138,29 +167,26 @@ def force_kill_browser_processes() -> int:
     return killed
 
 
-def get_bot(headless: bool = False) -> WhatsAppBot:
-    """Return a started bot.
-
-    The lock is only held while assigning the instance: starting Playwright
-    and waiting for a manual QR login can take minutes, and a cancel request
-    must never block behind that wait.
-    """
-    global _bot
+def get_bot(headless: bool = False, account_id: Optional[int] = None) -> WhatsAppBot:
+    """Return a started bot for one account (one browser profile per account)."""
+    aid = _active_scope(account_id).account_id
     with _bot_lock:
-        bot = _bot
-        if bot is None:
-            bot = WhatsAppBot(headless=headless)
-            _bot = bot
-        else:
+        bot = _bots.get(aid)
+        if bot is not None:
             return bot
+        bot = WhatsAppBot(headless=headless, session_dir=str(_session_dir(aid)))
+        _bots[aid] = bot
+        if aid == app_scope.DEFAULT_ACCOUNT_ID:
+            global _bot
+            _bot = bot
 
     try:
         bot.start()
         bot.navigate()
     except Exception:
         with _bot_lock:
-            if _bot is bot:
-                _bot = None
+            if _bots.get(aid) is bot:
+                _bots.pop(aid, None)
         try:
             bot.stop()
         except Exception:
@@ -169,20 +195,40 @@ def get_bot(headless: bool = False) -> WhatsAppBot:
     return bot
 
 
-def stop_bot() -> None:
-    global _bot
+def stop_bot(account_id: Optional[int] = None) -> None:
+    """Stop one account's browser; never touches another account's profile."""
+    aid = _active_scope(account_id).account_id
     with _bot_lock:
-        bot = _bot
-        _bot = None
+        bot = _bots.pop(aid, None)
+        if aid == app_scope.DEFAULT_ACCOUNT_ID:
+            global _bot
+            _bot = None
     if bot is not None:
         try:
             bot.stop()
         except Exception:
             pass
     # Whatever the graceful stop managed, make sure no Chromium process keeps
-    # running against the shared profile: Stop must not depend on a cooperative
-    # page that may be stuck mid-navigation.
-    force_kill_browser_processes()
+    # running against this account's profile.
+    force_kill_browser_processes(aid)
+
+
+def stop_all_bots() -> None:
+    """Stop every account (server shutdown / Kill Server only)."""
+    with _bot_lock:
+        bots = list(_bots.items())
+        _bots.clear()
+        global _bot
+        _bot = None
+    for aid, bot in bots:
+        try:
+            bot.stop()
+        except Exception:
+            pass
+        try:
+            force_kill_browser_processes(aid)
+        except Exception:
+            pass
 
 
 # ── session lifecycle (QR after N runs) ─────────────────────────────────
@@ -190,28 +236,30 @@ def stop_bot() -> None:
 SESSION_RUNS_KEY = "session_runs_used"
 
 
-def _session_dir_has_files() -> bool:
+def _session_dir_has_files(account_id: Optional[int] = None) -> bool:
     try:
-        return SESSION_DIR.exists() and any(SESSION_DIR.iterdir())
+        profile = _session_dir(account_id)
+        return profile.exists() and any(profile.iterdir())
     except Exception:
         return False
 
 
-def clear_session_dir() -> None:
-    """Delete the persisted WhatsApp profile so the next launch shows a QR."""
+def clear_session_dir(account_id: Optional[int] = None) -> None:
+    """Delete one account's persisted profile so its next launch shows a QR."""
+    profile = _session_dir(account_id)
     try:
-        shutil.rmtree(SESSION_DIR, ignore_errors=True)
+        shutil.rmtree(profile, ignore_errors=True)
     except Exception:
         pass
     try:
-        SESSION_DIR.mkdir(parents=True, exist_ok=True)
+        profile.mkdir(parents=True, exist_ok=True)
     except Exception:
         pass
 
 
 def _browser_open_state() -> Dict[str, Any]:
     with _bot_lock:
-        bot = _bot
+        bot = _lookup_bot(_active_scope().account_id)
     state = get_connection_state()
     headless = bot.headless if bot is not None else app_settings.get_bool("headless", False)
     return {
@@ -223,22 +271,29 @@ def _browser_open_state() -> Dict[str, Any]:
 
 
 def session_status() -> Dict[str, Any]:
+    active = _active_scope()
     limit = max(1, app_settings.get_int("qr_after_logins", 1))
-    used = max(0, app_settings.get_meta_int(SESSION_RUNS_KEY, 0))
+    used = max(0, app_settings.get_meta_int(app_scope.account_meta_key(SESSION_RUNS_KEY), 0))
     return {
+        "account_id": active.account_id,
+        "workspace_id": active.workspace_id,
+        "platform": active.platform,
+        "auth_mode": active.auth_mode,
         "used": used,
         "limit": limit,
         "session_exists": _session_dir_has_files(),
         "connected": _browser_open_state()["state"] == "connected",
-        "ever_connected": bool(app_settings.get_meta_int("whatsapp_ever_connected", 0)),
+        "ever_connected": bool(
+            app_settings.get_meta_int(app_scope.account_meta_key("whatsapp_ever_connected"), 0)
+        ),
         **_browser_open_state(),
     }
 
 
 def session_qr() -> Dict[str, Any]:
-    """Snapshot of the login flow for the dashboard QR panel."""
+    """Snapshot of the login flow for the current account's QR panel."""
     with _bot_lock:
-        bot = _bot
+        bot = _lookup_bot(_active_scope().account_id)
     state = get_connection_state()
     waiting = bool(state.get("qr_visible")) or state.get("state") in ("waiting_qr", "waiting_login")
     data_url = bot.qr_data_url() if (bot is not None and waiting) else None
@@ -267,7 +322,7 @@ def session_qr() -> Dict[str, Any]:
 def show_browser() -> Dict[str, Any]:
     """Temporarily switch a hidden session to a visible window for scanning."""
     with _bot_lock:
-        bot = _bot
+        bot = _lookup_bot(_active_scope().account_id)
     if bot is None:
         return {
             "ok": True,
@@ -306,7 +361,7 @@ def use_headless() -> Dict[str, Any]:
     except Exception as exc:  # settings write failed; still report gracefully
         log("warning", f"could not persist headless setting: {exc}", "whatsapp")
     with _bot_lock:
-        bot = _bot
+        bot = _lookup_bot(_active_scope().account_id)
     ok = True
     if bot is not None and not bot.headless:
         ok = bot.relaunch_headless()
@@ -329,7 +384,7 @@ def use_headed() -> Dict[str, Any]:
     except Exception as exc:  # settings write failed; still report gracefully
         log("warning", f"could not persist headed setting: {exc}", "whatsapp")
     with _bot_lock:
-        bot = _bot
+        bot = _lookup_bot(_active_scope().account_id)
     ok = True
     if bot is not None and bot.headless:
         ok = bot.relaunch_headed()
@@ -346,34 +401,35 @@ def use_headed() -> Dict[str, Any]:
 
 
 def reset_session() -> Dict[str, Any]:
-    """Forget the saved profile and force a QR scan on the next campaign run."""
+    """Forget one account's saved profile and force a QR on its next run."""
+    active = _active_scope()
     stop_bot()
     clear_session_dir()
-    app_settings.set_meta_int(SESSION_RUNS_KEY, 0)
-    app_settings.set_meta_int("whatsapp_ever_connected", 0)
+    app_settings.set_meta_int(app_scope.account_meta_key(SESSION_RUNS_KEY), 0)
+    app_settings.set_meta_int(app_scope.account_meta_key("whatsapp_ever_connected"), 0)
     try:
         update_connection_state("stopped", "Saved session cleared; QR required")
     except Exception:
         pass
-    log("info", "[session] reset requested; QR required on next run", "poster")
+    log(
+        "info",
+        f"[session] account {active.account_id} reset requested; QR required on next run",
+        "poster",
+    )
     return session_status()
 
 
 def prepare_session_for_run() -> Dict[str, Any]:
-    """Decide whether this run reuses the saved profile or asks for a QR.
-
-    ``qr_after_logins`` counts campaign runs between QR scans. With the default
-    (1) every run clears the profile and shows a fresh QR. With N=2 the profile
-    is reused for the second run, then cleared before the third.
-    """
+    """Decide whether this account reuses its saved profile or asks for a QR."""
     limit = max(1, app_settings.get_int("qr_after_logins", 1))
-    used = max(0, app_settings.get_meta_int(SESSION_RUNS_KEY, 0))
+    key = app_scope.account_meta_key(SESSION_RUNS_KEY)
+    used = max(0, app_settings.get_meta_int(key, 0))
     cleared = False
 
     if limit <= 1 or used >= limit:
         stop_bot()
         clear_session_dir()
-        app_settings.set_meta_int(SESSION_RUNS_KEY, 0)
+        app_settings.set_meta_int(key, 0)
         cleared = True
         try:
             update_connection_state("stopped", "Session cleared; QR required")
@@ -395,7 +451,7 @@ def pair_headed_for_run(campaign_id: int) -> bool:
     """
     cancel_event = _event_for(campaign_id)
     log("info", f"campaign {campaign_id}: opening visible browser for WhatsApp pairing", "campaign_runner")
-    bot = WhatsAppBot(headless=False)
+    bot = WhatsAppBot(headless=False, session_dir=str(_session_dir()))
     bot.cancel_event = cancel_event
     try:
         bot.start()
@@ -411,7 +467,7 @@ def pair_headed_for_run(campaign_id: int) -> bool:
         except Exception:
             pass
     if ok:
-        app_settings.set_meta_int("whatsapp_ever_connected", 1)
+        app_settings.set_meta_int(app_scope.account_meta_key("whatsapp_ever_connected"), 1)
         log("info", f"campaign {campaign_id}: WhatsApp paired; pairing window closed", "campaign_runner")
     else:
         log("warning", f"campaign {campaign_id}: WhatsApp pairing did not complete", "campaign_runner")
@@ -422,21 +478,31 @@ def pair_headed_for_run(campaign_id: int) -> bool:
 
 
 def reset_products_if_all_posted() -> None:
+    active = _active_scope()
     conn = get_conn()
-    rows = conn.execute("SELECT id, status FROM products").fetchall()
+    rows = conn.execute(
+        "SELECT id, status FROM products WHERE COALESCE(account_id, 1) = ?",
+        (active.account_id,),
+    ).fetchall()
     if not rows:
         conn.close()
         return
     reset = all(r["status"] == "isPosted" for r in rows)
     if reset:
-        conn.execute("UPDATE products SET status = 'isNotPosted', posted_at = NULL, updated_at = datetime('now')")
+        conn.execute(
+            "UPDATE products SET status = 'isNotPosted', posted_at = NULL, updated_at = datetime('now') "
+            "WHERE COALESCE(account_id, 1) = ?",
+            (active.account_id,),
+        )
         conn.commit()
         log("info", "all products posted; reset all to isNotPosted", "campaign_runner")
         scheduled = [
             r["id"]
             for r in conn.execute(
-                "SELECT id FROM campaigns WHERE next_run_at IS NOT NULL "
-                "AND product_id IS NOT NULL AND auto_product = 0"
+                "SELECT id FROM campaigns WHERE COALESCE(account_id, 1) = ? "
+                "AND next_run_at IS NOT NULL "
+                "AND product_id IS NOT NULL AND auto_product = 0",
+                (active.account_id,),
             ).fetchall()
         ]
     else:
@@ -451,7 +517,13 @@ def reset_products_if_all_posted() -> None:
 def pick_equitable_random_product(rePost: bool = False) -> Optional[Dict[str, Any]]:
     """Pick an unposted product, preferring the category that is least complete."""
     conn = get_conn()
-    rows = [dict(r) for r in conn.execute("SELECT * FROM products").fetchall()]
+    rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM products WHERE COALESCE(account_id, 1) = ?",
+            (_active_scope().account_id,),
+        ).fetchall()
+    ]
     conn.close()
     if not rows:
         return None
@@ -489,8 +561,8 @@ def mark_product_pending(pid: int) -> None:
     conn = get_conn()
     conn.execute(
         "UPDATE products SET status = 'isPending', updated_at = datetime('now') "
-        "WHERE id = ? AND status = 'isNotPosted'",
-        (pid,),
+        "WHERE id = ? AND status = 'isNotPosted' AND COALESCE(account_id, 1) = ?",
+        (pid, _active_scope().account_id),
     )
     conn.commit()
     conn.close()
@@ -500,8 +572,9 @@ def mark_product_posted(pid: int) -> None:
     conn = get_conn()
     conn.execute(
         "UPDATE products SET status = 'isPosted', posted_at = datetime('now'), "
-        "last_posted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?",
-        (pid,),
+        "last_posted_at = datetime('now'), updated_at = datetime('now') "
+        "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (pid, _active_scope().account_id),
     )
     conn.commit()
     conn.close()
@@ -527,8 +600,10 @@ def can_post_to_group(group: Dict[str, Any], repost: bool = False) -> bool:
 def mark_group_posted(group_id: int) -> None:
     conn = get_conn()
     conn.execute(
-        "UPDATE groups SET isPostedProductToday = isPostedProductToday + 1 WHERE id = ?",
-        (group_id,),
+        "UPDATE targets SET isPostedProductToday = isPostedProductToday + 1 "
+        "WHERE id = ? AND platform = 'whatsapp' AND kind = 'group' "
+        "AND COALESCE(account_id, 1) = ?",
+        (group_id, _active_scope().account_id),
     )
     conn.commit()
     conn.close()
@@ -586,11 +661,13 @@ def record_group_failure(
             target_name=target_name, campaign_id=campaign_id,
         )
         return "skipped"
+    aid = _active_scope().account_id
     conn = get_conn()
     row = conn.execute(
         "SELECT name, failures, total_misses, is_silenced, is_active "
-        "FROM groups WHERE id = ?",
-        (group_id,),
+        "FROM targets WHERE id = ? AND platform = 'whatsapp' AND kind = 'group' "
+        "AND COALESCE(account_id, 1) = ?",
+        (group_id, aid),
     ).fetchone()
     if not row:
         conn.close()
@@ -604,15 +681,18 @@ def record_group_failure(
     should_silence = failures >= threshold and not bool(row["is_silenced"])
     if should_silence:
         conn.execute(
-            "UPDATE groups SET failures = ?, total_misses = ?, last_missed_at = datetime('now'), "
-            "is_silenced = 1, silenced_at = datetime('now'), silence_reason = ? WHERE id = ?",
-            (failures, total_misses, f"auto: {failures} misses", group_id),
+            "UPDATE targets SET failures = ?, total_misses = ?, last_missed_at = datetime('now'), "
+            "is_silenced = 1, silenced_at = datetime('now'), silence_reason = ? "
+            "WHERE id = ? AND platform = 'whatsapp' AND kind = 'group' "
+            "AND COALESCE(account_id, 1) = ?",
+            (failures, total_misses, f"auto: {failures} misses", group_id, aid),
         )
     else:
         conn.execute(
-            "UPDATE groups SET failures = ?, total_misses = ?, last_missed_at = datetime('now') "
-            "WHERE id = ?",
-            (failures, total_misses, group_id),
+            "UPDATE targets SET failures = ?, total_misses = ?, last_missed_at = datetime('now') "
+            "WHERE id = ? AND platform = 'whatsapp' AND kind = 'group' "
+            "AND COALESCE(account_id, 1) = ?",
+            (failures, total_misses, group_id, aid),
         )
     conn.commit()
     conn.close()
@@ -646,26 +726,34 @@ def record_group_success(
 ) -> None:
     conn = get_conn()
     conn.execute(
-        "UPDATE groups SET failures = 0, last_success_at = datetime('now') WHERE id = ?",
-        (group_id,),
+        "UPDATE targets SET failures = 0, last_success_at = datetime('now') "
+        "WHERE id = ? AND platform = 'whatsapp' AND kind = 'group' "
+        "AND COALESCE(account_id, 1) = ?",
+        (group_id, _active_scope().account_id),
     )
     conn.commit()
     conn.close()
 
 
 def reset_daily_group_counts() -> None:
-    """Reset the per-group daily counter once per calendar day."""
+    """Reset one account's per-group daily counter once per calendar day."""
+    aid = _active_scope().account_id
     today = datetime.now().strftime("%Y-%m-%d")
+    key = app_scope.account_meta_key("last_group_reset", aid)
     conn = get_conn()
-    row = conn.execute("SELECT value FROM app_meta WHERE key = 'last_group_reset'").fetchone()
+    row = conn.execute("SELECT value FROM app_meta WHERE key = ?", (key,)).fetchone()
     if row and row["value"] == today:
         conn.close()
         return
-    conn.execute("UPDATE groups SET isPostedProductToday = 0")
     conn.execute(
-        "INSERT INTO app_meta (key, value) VALUES ('last_group_reset', ?) "
+        "UPDATE targets SET isPostedProductToday = 0 "
+        "WHERE platform = 'whatsapp' AND kind = 'group' AND COALESCE(account_id, 1) = ?",
+        (aid,),
+    )
+    conn.execute(
+        "INSERT INTO app_meta (key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (today,),
+        (key, today),
     )
     conn.commit()
     conn.close()
@@ -674,20 +762,34 @@ def reset_daily_group_counts() -> None:
 # ── campaign claiming / cancellation ───────────────────────────────────
 
 
-def try_claim_campaign(cid: int) -> bool:
-    """Atomically mark one campaign as running, refusing if another is running."""
+def try_claim_campaign(cid: int, account_id: Optional[int] = None) -> bool:
+    """Atomically claim a campaign for one account.
+
+    Only a campaign on the *same* account blocks the claim. Campaigns on other
+    accounts (including another workspace) can run at the same time.
+    """
+    aid = _active_scope(account_id).account_id
     conn = get_conn()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        campaign = conn.execute(
+            "SELECT account_id FROM campaigns WHERE id = ?", (cid,)
+        ).fetchone()
+        if not campaign or int(campaign["account_id"] or app_scope.DEFAULT_ACCOUNT_ID) != aid:
+            conn.rollback()
+            return False
         running = conn.execute(
-            "SELECT id FROM campaigns WHERE status = 'isRunning' LIMIT 1"
+            "SELECT id FROM campaigns WHERE status = 'isRunning' "
+            "AND COALESCE(account_id, 1) = ? LIMIT 1",
+            (aid,),
         ).fetchone()
         if running:
             conn.rollback()
             return False
         cur = conn.execute(
-            "UPDATE campaigns SET status = 'isRunning' WHERE id = ? AND status != 'isRunning'",
-            (cid,),
+            "UPDATE campaigns SET status = 'isRunning' "
+            "WHERE id = ? AND status != 'isRunning' AND COALESCE(account_id, 1) = ?",
+            (cid, aid),
         )
         conn.commit()
         return cur.rowcount > 0
@@ -696,6 +798,27 @@ def try_claim_campaign(cid: int) -> bool:
         raise
     finally:
         conn.close()
+
+
+def concurrent_run_warning(account_id: Optional[int] = None) -> Optional[str]:
+    """Warn (never block) when one account has more active runs than the limit."""
+    aid = _active_scope(account_id).account_id
+    threshold = max(1, app_settings.get_int("concurrent_wa_warning_threshold", 5))
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT COUNT(*) AS c FROM campaign_runs "
+        "WHERE COALESCE(account_id, 1) = ? AND status IN "
+        "('starting', 'running', 'paused', 'waiting_login', 'waiting_qr', 'reconnecting')",
+        (aid,),
+    ).fetchone()
+    conn.close()
+    count = int(row["c"] if row else 0)
+    if count >= threshold:
+        return (
+            f"{count} run(s) are active for this account (warning threshold "
+            f"{threshold}); this one is not blocked."
+        )
+    return None
 
 
 def _event_for(cid: int) -> threading.Event:
@@ -736,9 +859,14 @@ def cancel_campaign(cid: int) -> None:
     log("info", f"campaign {cid} cancelled", "campaign_runner")
 
 
-def is_any_campaign_running() -> bool:
+def is_any_campaign_running(account_id: Optional[int] = None) -> bool:
+    aid = _active_scope(account_id).account_id
     conn = get_conn()
-    row = conn.execute("SELECT COUNT(*) AS c FROM campaigns WHERE status = 'isRunning'").fetchone()
+    row = conn.execute(
+        "SELECT COUNT(*) AS c FROM campaigns "
+        "WHERE status = 'isRunning' AND COALESCE(account_id, 1) = ?",
+        (aid,),
+    ).fetchone()
     conn.close()
     return bool(row and row["c"] > 0)
 
@@ -754,6 +882,7 @@ def get_busy_recommendation() -> str:
 
 
 def _meta_get(key: str) -> int:
+    key = app_scope.account_meta_key(key)
     conn = get_conn()
     row = conn.execute("SELECT value FROM app_meta WHERE key = ?", (key,)).fetchone()
     conn.close()
@@ -764,6 +893,7 @@ def _meta_get(key: str) -> int:
 
 
 def _meta_set(key: str, value: int) -> None:
+    key = app_scope.account_meta_key(key)
     conn = get_conn()
     conn.execute(
         "INSERT INTO app_meta (key, value) VALUES (?, ?) "
@@ -810,6 +940,16 @@ def _batch(rows: List[Dict[str, Any]], campaign: Dict[str, Any], cursor_key: str
     return selected[:limit] if limit > 0 else selected
 
 
+def _campaign_selected_target_ids(campaign: Dict[str, Any]) -> List[int]:
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT target_id FROM campaign_targets WHERE campaign_id = ? ORDER BY target_id",
+        (campaign["id"],),
+    ).fetchall()
+    conn.close()
+    return [int(row["target_id"]) for row in rows]
+
+
 def _batch_scope_groups(
     campaign: Dict[str, Any],
     exclude_core: bool = False,
@@ -827,9 +967,10 @@ def _batch_scope_groups(
         "JOIN group_batch_members m ON m.group_id = g.id "
         "JOIN campaign_group_batches cgb ON cgb.batch_id = m.batch_id "
         "WHERE cgb.campaign_id = ? AND g.is_active = 1 "
+        "AND COALESCE(g.account_id, 1) = ? "
         "AND COALESCE(g.is_silenced, 0) = 0 "
         "GROUP BY g.id ORDER BY g.id",
-        (campaign["id"],),
+        (campaign["id"], _active_scope().account_id),
     ).fetchall()]
     conn.close()
     eligible = []
@@ -851,13 +992,20 @@ def _cycle_complete(cid: int, kind: str, campaign: Dict[str, Any]) -> bool:
     """
     if kind == "group":
         scope = campaign.get("target_scope")
-        if scope == "batch":
-            # The pool is resolved live from the selected batches. If it has
-            # one group, or batch_size covers it in one pass, there is no
+        if scope in ("batch", "collection"):
+            # The pool is resolved live from the selected collections. If it
+            # has one group, or batch_size covers it in one pass, there is no
             # further batch to run this cycle.
             pool_size = len(_batch_scope_groups(campaign))
             limit = int(campaign.get("batch_size") or 0)
             if pool_size <= 1 or limit <= 0 or limit >= pool_size:
+                return True
+        elif scope in ("single", "selected"):
+            selected = _campaign_selected_target_ids(campaign)
+            if not selected and campaign.get("group_id"):
+                selected = [int(campaign["group_id"])]
+            limit = int(campaign.get("batch_size") or 0)
+            if len(selected) <= 1 or limit <= 0 or limit >= len(selected):
                 return True
         elif scope != "all":
             return True
@@ -913,7 +1061,7 @@ def pick_group_batch(campaign: Dict[str, Any], exclude_core: bool = False, exclu
     # A "batch" campaign targets the live union of its selected batches. The
     # join/dedupe happens on every call, so membership changes are picked up
     # by the next run without touching the campaign.
-    if campaign.get("target_scope") == "batch":
+    if campaign.get("target_scope") in ("batch", "collection"):
         pool = [
             g for g in _batch_scope_groups(campaign, exclude_core, exclude_name)
             if can_post_to_group(g, repost=bool(campaign.get("rePost")))
@@ -928,7 +1076,9 @@ def pick_group_batch(campaign: Dict[str, Any], exclude_core: bool = False, exclu
 
     conn = get_conn()
     rows = [dict(r) for r in conn.execute(
-        "SELECT * FROM groups WHERE is_active = 1 AND COALESCE(is_silenced, 0) = 0 ORDER BY id"
+        "SELECT * FROM groups WHERE is_active = 1 AND COALESCE(is_silenced, 0) = 0 "
+        "AND COALESCE(account_id, 1) = ? ORDER BY id",
+        (_active_scope().account_id,),
     ).fetchall()]
     conn.close()
     eligible = []
@@ -943,14 +1093,24 @@ def pick_group_batch(campaign: Dict[str, Any], exclude_core: bool = False, exclu
         return []
     if campaign.get("target_scope") == "all":
         return _batch(eligible, campaign, f"campaign:{campaign['id']}:group_cursor")
-    if not campaign.get("group_id"):
+    selected_ids = _campaign_selected_target_ids(campaign)
+    if not selected_ids and campaign.get("group_id"):
+        selected_ids = [int(campaign["group_id"])]
+    if not selected_ids:
         return []
-    return [g for g in eligible if g["id"] == campaign["group_id"]]
+    wanted = set(selected_ids)
+    pool = [g for g in eligible if g["id"] in wanted]
+    if len(pool) <= 1:
+        return pool
+    return _batch(pool, campaign, f"campaign:{campaign['id']}:group_cursor")
 
 
 def pick_client_batch(campaign: Dict[str, Any]) -> List[Dict[str, Any]]:
     conn = get_conn()
-    rows = [dict(r) for r in conn.execute("SELECT * FROM clients ORDER BY id").fetchall()]
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM clients WHERE COALESCE(account_id, 1) = ? ORDER BY id",
+        (_active_scope().account_id,),
+    ).fetchall()]
     selected = [
         r["client_id"]
         for r in conn.execute(
@@ -981,7 +1141,7 @@ def _preview_group_pool(
     exclude_name: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """The same live pool ``pick_group_batch`` would use, without picking."""
-    if campaign.get("target_scope") == "batch":
+    if campaign.get("target_scope") in ("batch", "collection"):
         return [
             g for g in _batch_scope_groups(campaign, exclude_core, exclude_name)
             if can_post_to_group(g, repost=bool(campaign.get("rePost")))
@@ -989,7 +1149,9 @@ def _preview_group_pool(
 
     conn = get_conn()
     rows = [dict(r) for r in conn.execute(
-        "SELECT * FROM groups WHERE is_active = 1 AND COALESCE(is_silenced, 0) = 0 ORDER BY id"
+        "SELECT * FROM groups WHERE is_active = 1 AND COALESCE(is_silenced, 0) = 0 "
+        "AND COALESCE(account_id, 1) = ? ORDER BY id",
+        (_active_scope().account_id,),
     ).fetchall()]
     conn.close()
     eligible = []
@@ -1002,14 +1164,21 @@ def _preview_group_pool(
             eligible.append(group)
     if campaign.get("target_scope") == "all":
         return eligible
-    if not campaign.get("group_id"):
+    selected_ids = _campaign_selected_target_ids(campaign)
+    if not selected_ids and campaign.get("group_id"):
+        selected_ids = [int(campaign["group_id"])]
+    if not selected_ids:
         return []
-    return [g for g in eligible if g["id"] == campaign["group_id"]]
+    wanted = set(selected_ids)
+    return [g for g in eligible if g["id"] in wanted]
 
 
 def _preview_client_pool(campaign: Dict[str, Any]) -> List[Dict[str, Any]]:
     conn = get_conn()
-    rows = [dict(r) for r in conn.execute("SELECT * FROM clients ORDER BY id").fetchall()]
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM clients WHERE COALESCE(account_id, 1) = ? ORDER BY id",
+        (_active_scope().account_id,),
+    ).fetchall()]
     selected = [
         r["client_id"]
         for r in conn.execute(
@@ -1061,7 +1230,7 @@ def preview_remaining_groups(
     """
     if campaign.get("campaign_type") == "product_client":
         return preview_remaining_clients(campaign, run_id=run_id)
-    if campaign.get("target_scope") not in ("all", "batch"):
+    if campaign.get("target_scope") not in ("all", "batch", "collection", "selected"):
         return []
 
     pool = _preview_group_pool(campaign, exclude_core, exclude_name)
@@ -1176,17 +1345,24 @@ def record_campaign_post(
     product_id: Optional[int] = None,
 ) -> int:
     """Persist one campaign target result and roll it into today's analytics."""
+    active = _active_scope()
     conn = get_conn()
     cur = conn.execute(
-        "INSERT INTO campaign_posts (campaign_id, target_type, target_id, target_name, status, product_id) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (campaign_id, target_type, target_id, target_name, status, product_id),
+        "INSERT INTO campaign_posts (campaign_id, target_type, target_id, target_name, status, "
+        "product_id, account_id, workspace_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            campaign_id, target_type, target_id, target_name, status, product_id,
+            active.account_id, active.workspace_id,
+        ),
     )
     post_id = int(cur.lastrowid)
     if status == "sent":
         today = datetime.now().strftime("%Y-%m-%d")
         groups_reached = 1 if target_type == "group" else 0
-        row = conn.execute("SELECT id FROM analytics WHERE date = ?", (today,)).fetchone()
+        row = conn.execute(
+            "SELECT id FROM analytics WHERE date = ? AND COALESCE(account_id, 1) = ?",
+            (today, active.account_id),
+        ).fetchone()
         if row:
             conn.execute(
                 "UPDATE analytics SET posts_sent = posts_sent + 1, "
@@ -1195,8 +1371,9 @@ def record_campaign_post(
             )
         else:
             conn.execute(
-                "INSERT INTO analytics (date, posts_sent, groups_reached) VALUES (?, 1, ?)",
-                (today, groups_reached),
+                "INSERT INTO analytics (date, posts_sent, groups_reached, account_id, workspace_id) "
+                "VALUES (?, 1, ?, ?, ?)",
+                (today, groups_reached, active.account_id, active.workspace_id),
             )
     conn.commit()
     conn.close()
@@ -1238,7 +1415,10 @@ def _resolve_product(campaign: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not pid:
         return None
     conn = get_conn()
-    row = conn.execute("SELECT * FROM products WHERE id = ?", (pid,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM products WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (pid, _active_scope().account_id),
+    ).fetchone()
     conn.close()
     if not row:
         return None
@@ -1255,16 +1435,35 @@ def _resolve_product(campaign: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return product
 
 
-def run_campaign(cid: int) -> None:
-    """Run a campaign that has already been claimed with try_claim_campaign()."""
+def run_campaign(cid: int, account_id: Optional[int] = None) -> None:
+    """Run a claimed campaign inside its own workspace/account scope."""
+    active = _active_scope(account_id)
+    token = app_scope.set_scope(active)
+    try:
+        _run_campaign_inner(cid, active)
+    finally:
+        app_scope.reset_scope(token)
+
+
+def _run_campaign_inner(cid: int, active) -> None:
     clear_cancel(cid)
     conn = get_conn()
-    row = conn.execute("SELECT * FROM campaigns WHERE id = ?", (cid,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM campaigns WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (cid, active.account_id),
+    ).fetchone()
     conn.close()
     if not row:
         log("error", f"campaign {cid} not found", "campaign_runner")
         return
     campaign = dict(row)
+
+    # Non-WhatsApp platforms use the adapter seam and never touch Playwright.
+    # WhatsApp DEMO accounts (auth_mode "mock") do the same, so every DEMO
+    # account runs end-to-end offline (and concurrently).
+    if active.platform != "whatsapp" or active.auth_mode == "mock":
+        _run_mock_campaign(campaign, active)
+        return
 
     reset_products_if_all_posted()
     reset_daily_group_counts()
@@ -1312,9 +1511,10 @@ def run_campaign(cid: int) -> None:
                 )
 
         bot = get_bot(headless=app_settings.get_bool("headless", False))
+        _session_key = app_scope.account_meta_key(SESSION_RUNS_KEY)
         app_settings.set_meta_int(
-            SESSION_RUNS_KEY,
-            app_settings.get_meta_int(SESSION_RUNS_KEY, 0) + 1,
+            _session_key,
+            app_settings.get_meta_int(_session_key, 0) + 1,
         )
         bot.cancel_event = _event_for(cid)
         run_state.set_run_phase(run_id, status="running", phase="batch_starting")
@@ -1394,13 +1594,193 @@ def run_campaign(cid: int) -> None:
         # The profile is allowed this many runs between QR scans. Stopping the
         # browser here makes the next run relaunch and (when the limit is
         # reached) show a fresh QR instead of silently reusing a stale session.
-        if app_settings.get_meta_int(SESSION_RUNS_KEY, 0) >= session_limit:
+        if app_settings.get_meta_int(app_scope.account_meta_key(SESSION_RUNS_KEY), 0) >= session_limit:
             stop_bot()
             log(
                 "info",
                 "[session] run limit reached; browser stopped so the next run can ask for a QR",
                 "poster",
             )
+
+
+def _run_mock_campaign(campaign: Dict[str, Any], active) -> None:
+    """Run a non-WhatsApp (or WhatsApp DEMO) campaign through the adapter seam.
+
+    No Playwright is involved, so Instagram/Facebook/LinkedIn/X DEMO accounts
+    can run simultaneously with a WhatsApp account and with each other.
+    """
+    cid = campaign["id"]
+    scope = campaign.get("target_scope") or "single"
+    conn = get_conn()
+    account_row = conn.execute("SELECT * FROM accounts WHERE id = ?", (active.account_id,)).fetchone()
+    selected_ids = [
+        int(r["target_id"])
+        for r in conn.execute(
+            "SELECT target_id FROM campaign_targets WHERE campaign_id = ? ORDER BY target_id",
+            (cid,),
+        ).fetchall()
+    ]
+    collection_ids = [
+        int(r["collection_id"])
+        for r in conn.execute(
+            "SELECT collection_id FROM campaign_target_collections WHERE campaign_id = ?",
+            (cid,),
+        ).fetchall()
+    ]
+    if scope in ("batch", "collection"):
+        target_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT DISTINCT t.* FROM targets t "
+                "JOIN target_collection_members m ON m.target_id = t.id "
+                "WHERE m.collection_id IN ({}) AND COALESCE(t.account_id, 1) = ? "
+                "AND t.platform = ? AND COALESCE(t.is_active, 1) = 1 ORDER BY t.id".format(
+                    ",".join("?" for _ in collection_ids) or "NULL"
+                ),
+                (*collection_ids, active.account_id, active.platform),
+            ).fetchall()
+        ]
+    elif selected_ids and scope not in ("all",):
+        target_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM targets WHERE id IN ({}) AND COALESCE(account_id, 1) = ? "
+                "AND platform = ? AND COALESCE(is_active, 1) = 1 ORDER BY id".format(
+                    ",".join("?" for _ in selected_ids)
+                ),
+                (*selected_ids, active.account_id, active.platform),
+            ).fetchall()
+        ]
+    else:
+        target_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM targets WHERE COALESCE(account_id, 1) = ? "
+                "AND COALESCE(is_active, 1) = 1 AND platform = ? ORDER BY id",
+                (active.account_id, active.platform),
+            ).fetchall()
+        ]
+    conn.close()
+    account = dict(account_row) if account_row else {
+        "id": active.account_id,
+        "workspace_id": active.workspace_id,
+        "platform": active.platform,
+        "label": active.account_label,
+        "auth_mode": active.auth_mode,
+    }
+    adapter = get_adapter(account)
+
+    run_id: Optional[int] = None
+    posts_sent = 0
+    cancelled = False
+    run_status = "completed"
+    run_error: Optional[str] = None
+    try:
+        reset_products_if_all_posted()
+        reset_daily_group_counts()
+        refresh_pending_products()
+        product = None
+        if campaign["campaign_type"] in ("product_group", "product_client"):
+            product = _resolve_product(campaign)
+        if not product:
+            product = {
+                "name": campaign.get("name") or f"Campaign {cid}",
+                "description": campaign.get("my_group_link") or "",
+                "link": campaign.get("my_group_link"),
+            }
+        run_id = run_state.start_run(campaign, product)
+        run_state.set_run_phase(run_id, status="running", phase="resolving_targets")
+
+        targets = target_rows or [{
+            "id": 0,
+            "name": active.account_label,
+            "external_id": None,
+            "kind": "account",
+        }]
+        run_state.create_run_targets(run_id, cid, targets, target_type="platform")
+        run_state.set_run_phase(run_id, status="running", phase="posting")
+        text = build_product_text(product)
+        if active.platform == "x":
+            estimate = x_credit_estimate(text, bool(product.get("link")))
+            run_state.record_event(
+                run_id, "info", "progress",
+                f"X credit estimate: about {estimate} credit(s) for this post",
+                campaign_id=cid,
+            )
+
+        for target in targets:
+            if is_cancelled(cid):
+                break
+            run_state.set_current_target(
+                run_id, "platform", int(target.get("id") or 0), target.get("name"),
+                phase="posting",
+            )
+            result = adapter.publish(product, target, text=text)
+            if result.ok:
+                record_campaign_post(
+                    cid, "platform", target.get("id"), target.get("name") or "",
+                    "sent", product.get("id"),
+                )
+                run_state.record_target_result(
+                    run_id, "platform", int(target.get("id") or 0), "sent", result.message,
+                    target_name=target.get("name"), campaign_id=cid,
+                )
+                run_state.record_event(
+                    run_id, "info", "target_sent",
+                    f"[{adapter.capabilities.badge}] {result.message} -> {result.target}",
+                    target_type="platform", target_id=target.get("id"),
+                    target_name=target.get("name"), campaign_id=cid,
+                )
+                posts_sent += 1
+            else:
+                record_campaign_post(
+                    cid, "platform", target.get("id"), target.get("name") or "",
+                    "failed", product.get("id"),
+                )
+                run_state.record_target_result(
+                    run_id, "platform", int(target.get("id") or 0), "failed", result.message,
+                    target_name=target.get("name"), campaign_id=cid,
+                )
+        if product.get("id") and posts_sent:
+            mark_product_posted(product["id"])
+    except Exception as exc:
+        run_error = str(exc)
+        run_status = "failed"
+        log("error", f"campaign {cid} failed: {exc}", "campaign_runner")
+    finally:
+        cancelled = is_cancelled(cid)
+        if run_error:
+            run_status = "failed"
+        elif cancelled:
+            run_status = "stopped"
+        run_state.finish_run(run_id, run_status, run_error)
+        conn = get_conn()
+        conn.execute(
+            "UPDATE campaigns SET posts_sent = posts_sent + ?, last_run_at = datetime('now') "
+            "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+            (posts_sent, cid, active.account_id),
+        )
+        if not campaign.get("repeatPost") or cancelled:
+            conn.execute(
+                "UPDATE campaigns SET next_run_at = NULL WHERE id = ?", (cid,)
+            )
+            conn.execute("DELETE FROM schedules WHERE campaign_id = ?", (cid,))
+        conn.commit()
+        conn.close()
+        if cancelled:
+            set_campaign_status(cid, "isPosted")
+        elif campaign.get("repeatPost"):
+            upcoming = advance_after_run(cid)
+            set_campaign_status(cid, "isScheduledFor" if upcoming else "isPosted")
+        else:
+            set_campaign_status(cid, "isPosted")
+        refresh_pending_products()
+        reset_products_if_all_posted()
+        log(
+            "info",
+            f"[{active.platform.upper()}] campaign {cid} finished; posts_sent={posts_sent}",
+            "campaign_runner",
+        )
 
 
 def _run_target_progress(
@@ -1630,7 +2010,9 @@ def _next_my_group_link(campaign: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM groups WHERE is_my_group = 1 AND is_active = 1 "
         "AND COALESCE(is_silenced, 0) = 0 "
-        "AND link IS NOT NULL AND TRIM(link) != '' ORDER BY is_core DESC, id"
+        "AND COALESCE(account_id, 1) = ? "
+        "AND link IS NOT NULL AND TRIM(link) != '' ORDER BY is_core DESC, id",
+        (_active_scope().account_id,),
     ).fetchall()]
     conn.close()
     if not rows:
@@ -1774,26 +2156,41 @@ def due_campaigns() -> List[Dict[str, Any]]:
 def run_due_campaigns() -> None:
     for campaign in due_campaigns():
         cid = campaign["id"]
-        if try_claim_campaign(cid):
-            run_campaign(cid)
-        else:
-            when = defer_campaign(cid)
-            log(
-                "info",
-                f"campaign {cid} is busy; moved to next free slot {when}",
-                "scheduler",
-            )
+        active = app_scope.resolve_scope(account_id=int(campaign["account_id"] or 1))
+        token = app_scope.set_scope(active)
+        try:
+            if try_claim_campaign(cid, active.account_id):
+                run_campaign(cid, active.account_id)
+            else:
+                when = defer_campaign(cid)
+                log(
+                    "info",
+                    f"campaign {cid} is busy on account {active.account_id}; "
+                    f"moved to next free slot {when}",
+                    "scheduler",
+                )
+        finally:
+            app_scope.reset_scope(token)
 
 
 def sync_all_campaigns() -> None:
-    """Generate schedules for campaigns that are waiting to run."""
+    """Generate schedules for waiting campaigns across every account."""
     conn = get_conn()
     rows = conn.execute(
-        "SELECT id FROM campaigns WHERE status IN ('isScheduledFor', 'isBusy')"
+        "SELECT id, COALESCE(account_id, 1) AS account_id FROM campaigns "
+        "WHERE status IN ('isScheduledFor', 'isBusy')"
     ).fetchall()
     conn.close()
     for row in rows:
-        sync_campaign_schedule(row["id"])
+        try:
+            active = app_scope.resolve_scope(account_id=int(row["account_id"]))
+            token = app_scope.set_scope(active)
+            try:
+                sync_campaign_schedule(row["id"])
+            finally:
+                app_scope.reset_scope(token)
+        except Exception as exc:
+            log("warning", f"could not sync campaign {row['id']} schedule: {exc}", "scheduler")
 
 
 # Backwards-compatible aliases used by main.py / __init__.
@@ -1807,8 +2204,11 @@ def run_due_schedules() -> None:
 
 def check_schedule_conflicts(start_time: str, end_time: str, exclude_schedule_id: Optional[int] = None) -> bool:
     conn = get_conn()
-    sql = "SELECT COUNT(*) AS c FROM schedules WHERE status = 'active' AND start_time < ? AND end_time > ?"
-    params: List[Any] = [end_time, start_time]
+    sql = (
+        "SELECT COUNT(*) AS c FROM schedules WHERE status = 'active' "
+        "AND start_time < ? AND end_time > ? AND COALESCE(account_id, 1) = ?"
+    )
+    params: List[Any] = [end_time, start_time, _active_scope().account_id]
     if exclude_schedule_id is not None:
         sql += " AND id != ?"
         params.append(exclude_schedule_id)

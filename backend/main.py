@@ -1,7 +1,7 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File
+from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, Response, JSONResponse
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -19,10 +19,12 @@ import uvicorn
 
 from db_logic import init_db, log, logs, get_conn, query, execute
 from bot import reports
-from config import DB_PATH, API_HOST, API_PORT, UPLOAD_DIR
+from config import DB_PATH, API_HOST, API_PORT, UPLOAD_DIR, SESSION_DIR
+import scope as app_scope
+from platforms import platform_catalog, get_capabilities
 from bot import (
-    WhatsAppBot, stop_bot, run_campaign, cancel_campaign, try_claim_campaign,
-    is_any_campaign_running, get_busy_recommendation,
+    WhatsAppBot, stop_bot, stop_all_bots, run_campaign, cancel_campaign, try_claim_campaign,
+    is_any_campaign_running, get_busy_recommendation, concurrent_run_warning,
     check_schedule_conflicts, run_due_schedules, due_campaigns,
     sync_all_campaigns, defer_campaign,
     reset_products_if_all_posted,
@@ -47,10 +49,13 @@ from seed_groups import maybe_seed_groups, seed_groups, SEED_JSON
 from seed_products import seed_products
 from models import (
     Product, ProductInput, ProductStatusUpdate, Group, GroupInput, Client, ClientInput,
+    Target, TargetInput, TargetCollection, TargetCollectionBase,
     Feedback, FeedbackInput, FeedbackUpdate,
     Campaign, CampaignInput, GroupBatch, GroupBatchBase, ClientBatch, ClientBatchBase,
     Schedule, ScheduleBase, LogEntry,
     LiveDbPayload, LiveDbHealth, LiveDbFlow, LiveDbStepFailure, LiveDbEvent, LiveDbRun,
+    Workspace, WorkspaceBase, Account, AccountBase, AccountUpdate,
+    PlatformTarget, PlatformTargetBase, CloneRequest,
 )
 
 @asynccontextmanager
@@ -75,7 +80,7 @@ async def lifespan(_: FastAPI):
     start_scheduler()
     yield
     _scheduler_stop.set()
-    stop_bot()
+    stop_all_bots()
 
 
 app = FastAPI(title="Marketing Bot API", version="0.3.0", lifespan=lifespan)
@@ -91,10 +96,58 @@ app.add_middleware(
 # Uploaded media is always served, whether or not the UI is built yet.
 app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
 
-_bot: Optional[WhatsAppBot] = None
-_bot_lock = threading.Lock()
 _scheduler_thread: Optional[threading.Thread] = None
 _scheduler_stop = threading.Event()
+
+
+@app.middleware("http")
+async def scope_middleware(request: Request, call_next):
+    """Resolve the workspace/account for every request.
+
+    The dashboard persists its active scope in localStorage and sends it as
+    headers. Missing headers keep the historical single-account behaviour
+    (default account), which also keeps existing tests and bookmarks working.
+    """
+    def _int(value):
+        try:
+            return int(value) if value not in (None, "", "undefined", "null") else None
+        except (TypeError, ValueError):
+            return None
+
+    workspace_id = _int(request.headers.get("X-Workspace-Id")) or _int(
+        request.query_params.get("workspace_id")
+    )
+    account_id = _int(request.headers.get("X-Account-Id")) or _int(
+        request.query_params.get("account_id")
+    )
+    try:
+        active = app_scope.resolve_scope(workspace_id=workspace_id, account_id=account_id)
+    except app_scope.ScopeNotFound as exc:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+    token = app_scope.set_scope(active)
+    try:
+        response = await call_next(request)
+    finally:
+        app_scope.reset_scope(token)
+    response.headers["X-Workspace-Id"] = str(active.workspace_id)
+    response.headers["X-Account-Id"] = str(active.account_id)
+    response.headers["X-Account-Platform"] = active.platform
+    return response
+
+
+def _current_account_id() -> int:
+    return app_scope.current_scope().account_id
+
+
+def _current_workspace_id() -> int:
+    return app_scope.current_scope().workspace_id
+
+
+def _scoped_or_404(table: str, row_id: int) -> dict:
+    row = app_scope.scoped_row(table, row_id)
+    if not row:
+        raise HTTPException(status_code=404, detail=f"{table.rstrip('s')} not found")
+    return row
 
 
 def _frontend_dist() -> Path:
@@ -140,7 +193,11 @@ def start_scheduler():
             except Exception as e:
                 log("error", f"retention cleanup error: {e}", "maintenance")
             try:
-                reports.maybe_generate_weekly()
+                for _account in app_scope.all_accounts():
+                    with app_scope.use_scope(
+                        app_scope.resolve_scope(account_id=int(_account["account_id"]))
+                    ):
+                        reports.maybe_generate_weekly()
             except Exception as e:
                 log("error", f"weekly market report failed: {e}", "reports")
             _scheduler_stop.wait(max(1, app_settings.get_int("scheduler_tick_seconds", 5)))
@@ -154,6 +211,455 @@ def health():
     return {"status": "ok", "db": str(DB_PATH)}
 
 
+# ── workspaces / accounts / platform catalogue ──────────────────────────
+def _account_payload(row: dict) -> dict:
+    data = dict(row)
+    platform = str(data.get("platform") or "whatsapp")
+    caps = get_capabilities(platform)
+    data["platform_label"] = caps.label
+    data["platform_badge"] = caps.badge
+    data["capabilities"] = caps.as_dict()
+    data["is_demo"] = bool(data.get("is_demo"))
+    return data
+
+
+def _workspace_payload(row: dict) -> dict:
+    data = dict(row)
+    data["account_count"] = int(data.get("account_count") or 0)
+    return data
+
+
+@app.get("/platforms")
+def list_platforms():
+    return {"platforms": platform_catalog()}
+
+
+@app.get("/scope")
+def get_current_scope():
+    active = app_scope.current_scope()
+    return {
+        **active.as_dict(),
+        "accounts": [_account_payload(r) for r in query(
+            "SELECT * FROM accounts WHERE workspace_id = ? ORDER BY id",
+            (active.workspace_id,),
+        )],
+        "workspaces": [_workspace_payload(r) for r in query(
+            "SELECT w.*, (SELECT COUNT(*) FROM accounts a WHERE a.workspace_id = w.id) AS account_count "
+            "FROM workspaces w ORDER BY w.id"
+        )],
+    }
+
+
+@app.get("/workspaces", response_model=List[Workspace])
+def list_workspaces():
+    return [
+        _workspace_payload(r)
+        for r in query(
+            "SELECT w.*, (SELECT COUNT(*) FROM accounts a WHERE a.workspace_id = w.id) AS account_count "
+            "FROM workspaces w ORDER BY w.id"
+        )
+    ]
+
+
+@app.post("/workspaces", response_model=Workspace)
+def create_workspace(payload: WorkspaceBase):
+    existing = query("SELECT id FROM workspaces WHERE lower(trim(name)) = lower(trim(?))", (payload.name,))
+    if existing:
+        raise HTTPException(status_code=400, detail="a workspace with that name already exists")
+    slug = (payload.slug or payload.name).strip().lower()
+    slug = "".join(ch if ch.isalnum() else "-" for ch in slug).strip("-") or None
+    wid = execute(
+        "INSERT INTO workspaces (name, slug, created_at) VALUES (?, ?, datetime('now'))",
+        (payload.name, slug),
+    )
+    row = query(
+        "SELECT w.*, 0 AS account_count FROM workspaces w WHERE w.id = ?", (wid,)
+    )
+    return _workspace_payload(row[0]) if row else {"id": wid, "name": payload.name, "account_count": 0}
+
+
+@app.patch("/workspaces/{wid}", response_model=Workspace)
+def update_workspace(wid: int, payload: WorkspaceBase):
+    row = query("SELECT id FROM workspaces WHERE id = ?", (wid,))
+    if not row:
+        raise HTTPException(status_code=404, detail="workspace not found")
+    execute(
+        "UPDATE workspaces SET name = ?, updated_at = datetime('now') WHERE id = ?",
+        (payload.name, wid),
+    )
+    rows = query(
+        "SELECT w.*, (SELECT COUNT(*) FROM accounts a WHERE a.workspace_id = w.id) AS account_count "
+        "FROM workspaces w WHERE w.id = ?",
+        (wid,),
+    )
+    return _workspace_payload(rows[0])
+
+
+@app.delete("/workspaces/{wid}")
+def delete_workspace(wid: int):
+    count = query("SELECT COUNT(*) AS c FROM accounts WHERE workspace_id = ?", (wid,))
+    if count and int(count[0]["c"]) > 0:
+        raise HTTPException(status_code=409, detail="move or delete this workspace's accounts first")
+    execute("DELETE FROM workspace_templates WHERE workspace_id = ?", (wid,))
+    execute("DELETE FROM workspaces WHERE id = ?", (wid,))
+    return {"deleted": wid}
+
+
+@app.get("/accounts", response_model=List[Account])
+def list_accounts(workspace_id: Optional[int] = None):
+    wid = workspace_id or _current_workspace_id()
+    return [
+        _account_payload(r)
+        for r in query("SELECT * FROM accounts WHERE workspace_id = ? ORDER BY id", (wid,))
+    ]
+
+
+@app.post("/workspaces/{wid}/accounts", response_model=Account)
+def create_account(wid: int, payload: AccountBase):
+    workspace = query("SELECT id FROM workspaces WHERE id = ?", (wid,))
+    if not workspace:
+        raise HTTPException(status_code=404, detail="workspace not found")
+    is_demo = bool(payload.is_demo)
+    if payload.auth_mode in ("qr", "oauth") and payload.credentials_ref:
+        is_demo = False
+    aid = execute(
+        "INSERT INTO accounts (workspace_id, platform, label, auth_mode, credentials_ref, "
+        "session_dir, is_demo, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+        (
+            wid, payload.platform, payload.label, payload.auth_mode,
+            payload.credentials_ref, None, 1 if is_demo else 0,
+        ),
+    )
+    if payload.platform == "whatsapp":
+        session_dir = SESSION_DIR.parent / f"whatsapp_session_{aid}"
+        session_dir.mkdir(parents=True, exist_ok=True)
+        execute("UPDATE accounts SET session_dir = ? WHERE id = ?", (str(session_dir), aid))
+    execute(
+        "INSERT OR IGNORE INTO account_connection_state (account_id, state) VALUES (?, 'unknown')",
+        (aid,),
+    )
+    rows = query("SELECT * FROM accounts WHERE id = ?", (aid,))
+    return _account_payload(rows[0])
+
+
+@app.patch("/accounts/{aid}", response_model=Account)
+def update_account(aid: int, payload: AccountUpdate):
+    row = query("SELECT * FROM accounts WHERE id = ?", (aid,))
+    if not row:
+        raise HTTPException(status_code=404, detail="account not found")
+    if row[0]["workspace_id"] != _current_workspace_id() and aid != _current_account_id():
+        # Accounts are visible through their workspace; do not allow a hidden
+        # cross-workspace edit even when the id is guessed.
+        raise HTTPException(status_code=404, detail="account not found")
+    fields: List[str] = []
+    params: List[Any] = []
+    if payload.label is not None:
+        fields.append("label = ?")
+        params.append(payload.label.strip() or row[0]["label"])
+    if payload.auth_mode is not None:
+        fields.append("auth_mode = ?")
+        params.append(payload.auth_mode)
+        if payload.auth_mode == "mock":
+            fields.append("is_demo = 1")
+        elif payload.is_demo is None:
+            fields.append("is_demo = 0")
+    if payload.credentials_ref is not None:
+        fields.append("credentials_ref = ?")
+        params.append(payload.credentials_ref)
+    if payload.is_demo is not None:
+        fields.append("is_demo = ?")
+        params.append(1 if payload.is_demo else 0)
+    if not fields:
+        raise HTTPException(status_code=400, detail="provide at least one field to update")
+    fields.append("updated_at = datetime('now')")
+    params.append(aid)
+    execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id = ?", tuple(params))
+    rows = query("SELECT * FROM accounts WHERE id = ?", (aid,))
+    return _account_payload(rows[0])
+
+
+@app.delete("/accounts/{aid}")
+def delete_account(aid: int):
+    row = query("SELECT * FROM accounts WHERE id = ?", (aid,))
+    if not row:
+        raise HTTPException(status_code=404, detail="account not found")
+    if row[0]["workspace_id"] != _current_workspace_id():
+        raise HTTPException(status_code=404, detail="account not found")
+    total = query("SELECT COUNT(*) AS c FROM accounts")
+    if total and int(total[0]["c"]) <= 1:
+        raise HTTPException(status_code=409, detail="the last account cannot be deleted")
+    execute(
+        "DELETE FROM campaign_targets WHERE target_id IN "
+        "(SELECT id FROM targets WHERE account_id = ?)",
+        (aid,),
+    )
+    execute(
+        "DELETE FROM target_collection_members WHERE target_id IN "
+        "(SELECT id FROM targets WHERE account_id = ?)",
+        (aid,),
+    )
+    execute(
+        "DELETE FROM campaign_target_collections WHERE collection_id IN "
+        "(SELECT id FROM target_collections WHERE account_id = ?)",
+        (aid,),
+    )
+    execute("DELETE FROM target_collections WHERE account_id = ?", (aid,))
+    execute("DELETE FROM targets WHERE account_id = ?", (aid,))
+    execute("DELETE FROM account_connection_state WHERE account_id = ?", (aid,))
+    execute("DELETE FROM accounts WHERE id = ?", (aid,))
+    return {"deleted": aid}
+
+
+@app.get("/accounts/{aid}/targets", response_model=List[PlatformTarget])
+def list_platform_targets(aid: int):
+    row = query("SELECT * FROM accounts WHERE id = ?", (aid,))
+    if not row or row[0]["workspace_id"] != _current_workspace_id():
+        raise HTTPException(status_code=404, detail="account not found")
+    return query(
+        "SELECT * FROM targets WHERE account_id = ? "
+        "AND NOT (platform = 'whatsapp' AND kind = 'group') ORDER BY id",
+        (aid,),
+    )
+
+
+@app.post("/accounts/{aid}/targets", response_model=PlatformTarget)
+def create_platform_target(aid: int, payload: PlatformTargetBase):
+    row = query("SELECT * FROM accounts WHERE id = ?", (aid,))
+    if not row or row[0]["workspace_id"] != _current_workspace_id():
+        raise HTTPException(status_code=404, detail="account not found")
+    tid = execute(
+        "INSERT INTO targets (workspace_id, account_id, platform, name, external_id, "
+        "kind, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+        (
+            row[0]["workspace_id"], aid, payload.platform or row[0]["platform"],
+            payload.name, payload.external_id, payload.kind, 1 if payload.is_active else 0,
+        ),
+    )
+    return query("SELECT * FROM targets WHERE id = ?", (tid,))[0]
+
+
+@app.patch("/platform-targets/{tid}", response_model=PlatformTarget)
+def update_platform_target(tid: int, payload: PlatformTargetBase):
+    row = query(
+        "SELECT t.* FROM targets t JOIN accounts a ON a.id = t.account_id "
+        "WHERE t.id = ? AND a.workspace_id = ?",
+        (tid, _current_workspace_id()),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="target not found")
+    execute(
+        "UPDATE targets SET name = ?, external_id = ?, kind = ?, is_active = ?, "
+        "updated_at = datetime('now') WHERE id = ?",
+        (
+            payload.name, payload.external_id, payload.kind,
+            1 if payload.is_active else 0, tid,
+        ),
+    )
+    return query("SELECT * FROM targets WHERE id = ?", (tid,))[0]
+
+
+@app.delete("/platform-targets/{tid}")
+def delete_platform_target(tid: int):
+    row = query(
+        "SELECT t.id FROM targets t JOIN accounts a ON a.id = t.account_id "
+        "WHERE t.id = ? AND a.workspace_id = ?",
+        (tid, _current_workspace_id()),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="target not found")
+    execute("DELETE FROM target_collection_members WHERE target_id = ?", (tid,))
+    execute("DELETE FROM campaign_targets WHERE target_id = ?", (tid,))
+    execute("DELETE FROM targets WHERE id = ?", (tid,))
+    return {"deleted": tid}
+
+
+def _clone_rows(source_account_id: int, target_account_id: int, payload: CloneRequest) -> dict:
+    source = query("SELECT * FROM accounts WHERE id = ?", (source_account_id,))
+    target = query("SELECT * FROM accounts WHERE id = ?", (target_account_id,))
+    if not source or not target or source[0]["workspace_id"] != target[0]["workspace_id"]:
+        raise HTTPException(status_code=404, detail="source and target accounts must share a workspace")
+    if source_account_id == target_account_id:
+        raise HTTPException(status_code=400, detail="choose a different source account")
+    active = app_scope.resolve_scope(account_id=target_account_id)
+    counts = {"products": 0, "campaigns": 0, "groups": 0, "clients": 0}
+    product_map: Dict[int, int] = {}
+
+    if payload.include_groups:
+        for row in query(
+            "SELECT * FROM groups WHERE COALESCE(account_id, 1) = ?", (source_account_id,)
+        ):
+            counts["groups"] += 1
+            execute(
+                "INSERT INTO targets (name, category, location, n, link, is_my_group, is_core, "
+                "platform, kind, account_id, workspace_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'whatsapp', 'group', ?, ?)",
+                (
+                    row["name"], row["category"], row["location"], row["n"], row["link"],
+                    row["is_my_group"], row["is_core"], active.account_id, active.workspace_id,
+                ),
+            )
+    if payload.include_clients:
+        for row in query(
+            "SELECT * FROM clients WHERE COALESCE(account_id, 1) = ?", (source_account_id,)
+        ):
+            counts["clients"] += 1
+            execute(
+                "INSERT INTO clients (name, number, category, location, birthdays, "
+                "account_id, workspace_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    row["name"], row["number"], row["category"], row["location"],
+                    row["birthdays"], active.account_id, active.workspace_id,
+                ),
+            )
+    if payload.include_products:
+        for row in query(
+            "SELECT * FROM products WHERE COALESCE(account_id, 1) = ?", (source_account_id,)
+        ):
+            new_id = execute(
+                "INSERT INTO products (name, description, media_url, link, category, platform, "
+                "status, updated_at, account_id, workspace_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'isNotPosted', datetime('now'), ?, ?)",
+                (
+                    row["name"], row["description"], row["media_url"], row["link"],
+                    row["category"], row.get("platform") or active.platform,
+                    active.account_id, active.workspace_id,
+                ),
+            )
+            product_map[int(row["id"])] = int(new_id)
+            counts["products"] += 1
+    if payload.include_campaigns:
+        for row in query(
+            "SELECT * FROM campaigns WHERE COALESCE(account_id, 1) = ?", (source_account_id,)
+        ):
+            execute(
+                "INSERT INTO campaigns (name, campaign_type, product_id, group_id, client_id, "
+                "my_group_link, scheduled_time, status, rePost, repeatPost, frequency, repeat_day, "
+                "repeat_time, target_scope, auto_product, batch_size, duration_minutes, "
+                "capture_replies, capture_dwell_seconds, account_id, workspace_id) "
+                "VALUES (?, ?, ?, NULL, NULL, ?, NULL, 'isScheduledFor', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    row["name"], row["campaign_type"],
+                    product_map.get(int(row["product_id"])) if row.get("product_id") else None,
+                    row["my_group_link"], row["rePost"], row["repeatPost"], row["frequency"],
+                    row["repeat_day"], row["repeat_time"], row["target_scope"], row["auto_product"],
+                    row["batch_size"], row["duration_minutes"], row["capture_replies"],
+                    row["capture_dwell_seconds"], active.account_id, active.workspace_id,
+                ),
+            )
+            counts["campaigns"] += 1
+    return {"source_account_id": source_account_id, "target_account_id": target_account_id, **counts}
+
+
+@app.post("/accounts/{aid}/clone-from")
+def clone_from_account(aid: int, payload: CloneRequest):
+    return _clone_rows(payload.source_account_id, aid, payload)
+
+
+# ── workspace templates (snapshot -> independent clone) ─────────────────
+@app.get("/workspace-templates")
+def list_workspace_templates():
+    return query(
+        "SELECT id, workspace_id, kind, name, created_at, updated_at "
+        "FROM workspace_templates WHERE workspace_id = ? ORDER BY id DESC",
+        (_current_workspace_id(),),
+    )
+
+
+@app.post("/workspace-templates")
+def create_workspace_template(payload: dict):
+    kind = str(payload.get("kind") or "").lower()
+    name = str(payload.get("name") or "").strip()
+    if kind not in ("product", "campaign") or not name:
+        raise HTTPException(status_code=400, detail="kind must be product|campaign and name is required")
+    source_account_id = payload.get("source_account_id")
+    if not source_account_id:
+        raise HTTPException(status_code=400, detail="source_account_id is required")
+    source = query("SELECT * FROM accounts WHERE id = ?", (int(source_account_id),))
+    if not source or source[0]["workspace_id"] != _current_workspace_id():
+        raise HTTPException(status_code=404, detail="source account not found")
+    if kind == "product":
+        rows = query(
+            "SELECT name, description, media_url, link, category, platform FROM products "
+            "WHERE COALESCE(account_id, 1) = ?",
+            (int(source_account_id),),
+        )
+    else:
+        rows = query(
+            "SELECT name, campaign_type, my_group_link, rePost, repeatPost, frequency, "
+            "repeat_day, repeat_time, target_scope, auto_product, batch_size, duration_minutes, "
+            "capture_replies, capture_dwell_seconds FROM campaigns WHERE COALESCE(account_id, 1) = ?",
+            (int(source_account_id),),
+        )
+    tid = execute(
+        "INSERT INTO workspace_templates (workspace_id, kind, name, payload_json, created_at) "
+        "VALUES (?, ?, ?, ?, datetime('now'))",
+        (_current_workspace_id(), kind, name, json.dumps(rows)),
+    )
+    return {"id": tid, "kind": kind, "name": name, "row_count": len(rows)}
+
+
+@app.post("/workspace-templates/{tid}/clone")
+def clone_workspace_template(tid: int, payload: dict):
+    account_id = payload.get("account_id")
+    if not account_id:
+        raise HTTPException(status_code=400, detail="account_id is required")
+    target = query("SELECT * FROM accounts WHERE id = ?", (int(account_id),))
+    if not target or target[0]["workspace_id"] != _current_workspace_id():
+        raise HTTPException(status_code=404, detail="account not found")
+    rows = query(
+        "SELECT * FROM workspace_templates WHERE id = ? AND workspace_id = ?",
+        (tid, _current_workspace_id()),
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="template not found")
+    template = rows[0]
+    data = json.loads(template["payload_json"] or "[]")
+    active = app_scope.resolve_scope(account_id=int(account_id))
+    created = 0
+    for item in data:
+        if template["kind"] == "product":
+            execute(
+                "INSERT INTO products (name, description, media_url, link, category, platform, "
+                "status, updated_at, account_id, workspace_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'isNotPosted', datetime('now'), ?, ?)",
+                (
+                    item.get("name"), item.get("description"), item.get("media_url"),
+                    item.get("link"), item.get("category"), item.get("platform") or active.platform,
+                    active.account_id, active.workspace_id,
+                ),
+            )
+        else:
+            execute(
+                "INSERT INTO campaigns (name, campaign_type, product_id, group_id, client_id, "
+                "my_group_link, scheduled_time, status, rePost, repeatPost, frequency, repeat_day, "
+                "repeat_time, target_scope, auto_product, batch_size, duration_minutes, "
+                "capture_replies, capture_dwell_seconds, account_id, workspace_id) "
+                "VALUES (?, ?, NULL, NULL, NULL, ?, NULL, 'isScheduledFor', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    item.get("name"), item.get("campaign_type"), item.get("my_group_link"),
+                    item.get("rePost"), item.get("repeatPost"), item.get("frequency"),
+                    item.get("repeat_day"), item.get("repeat_time"), item.get("target_scope"),
+                    item.get("auto_product"), item.get("batch_size"), item.get("duration_minutes"),
+                    item.get("capture_replies"), item.get("capture_dwell_seconds"),
+                    active.account_id, active.workspace_id,
+                ),
+            )
+        created += 1
+    return {"template_id": tid, "account_id": int(account_id), "created": created}
+
+
+@app.delete("/workspace-templates/{tid}")
+def delete_workspace_template(tid: int):
+    row = query(
+        "SELECT id FROM workspace_templates WHERE id = ? AND workspace_id = ?",
+        (tid, _current_workspace_id()),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="template not found")
+    execute("DELETE FROM workspace_templates WHERE id = ?", (tid,))
+    return {"deleted": tid}
+
+
 # ── logs ────────────────────────────────────────────────────────────────
 @app.get("/logs", response_model=List[LogEntry])
 def get_logs(limit: int = 50):
@@ -163,26 +669,44 @@ def get_logs(limit: int = 50):
 # ── products ────────────────────────────────────────────────────────────
 @app.get("/products", response_model=List[Product])
 def list_products():
-    return query("SELECT * FROM products ORDER BY id DESC")
+    return query(
+        "SELECT * FROM products WHERE COALESCE(account_id, 1) = ? ORDER BY id DESC",
+        (_current_account_id(),),
+    )
 
 
 @app.post("/products", response_model=Product)
 def create_product(p: ProductInput):
+    active = app_scope.current_scope()
+    platform = (p.platform or active.platform or "whatsapp").lower()
     pid = execute(
-        "INSERT INTO products (name, description, media_url, link, category, status, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, 'isNotPosted', datetime('now'))",
-        (p.name, p.description, p.media_url, p.link, p.category),
+        "INSERT INTO products (name, description, media_url, link, category, platform, status, "
+        "updated_at, account_id, workspace_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'isNotPosted', datetime('now'), ?, ?)",
+        (
+            p.name, p.description, p.media_url, p.link, p.category, platform,
+            active.account_id, active.workspace_id,
+        ),
     )
     row = query("SELECT * FROM products WHERE id = ?", (pid,))
-    return row[0] if row else {**p.dict(), "id": pid, "status": "isNotPosted"}
+    return row[0] if row else {
+        **p.dict(), "id": pid, "platform": platform, "status": "isNotPosted",
+    }
 
 
 @app.patch("/products/{pid}", response_model=Product)
 def update_product(pid: int, p: ProductInput):
+    _scoped_or_404("products", pid)
+    active = app_scope.current_scope()
+    platform = (p.platform or active.platform or "whatsapp").lower()
     execute(
         "UPDATE products SET name = ?, description = ?, media_url = ?, link = ?, category = ?, "
-        "status = ?, updated_at = datetime('now') WHERE id = ?",
-        (p.name, p.description, p.media_url, p.link, p.category, p.status, pid),
+        "platform = ?, status = ?, updated_at = datetime('now') "
+        "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (
+            p.name, p.description, p.media_url, p.link, p.category, platform,
+            p.status, pid, active.account_id,
+        ),
     )
     row = query("SELECT * FROM products WHERE id = ?", (pid,))
     if not row:
@@ -192,18 +716,23 @@ def update_product(pid: int, p: ProductInput):
 
 @app.delete("/products/{pid}")
 def delete_product(pid: int):
-    execute("DELETE FROM products WHERE id = ?", (pid,))
+    _scoped_or_404("products", pid)
+    execute(
+        "DELETE FROM products WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (pid, _current_account_id()),
+    )
     return {"deleted": pid}
 
 
 @app.patch("/products/{pid}/status")
 def update_product_status(pid: int, payload: ProductStatusUpdate):
+    _scoped_or_404("products", pid)
     conn = get_conn()
     conn.execute(
         "UPDATE products SET status = ?, "
         "posted_at = CASE WHEN ? = 'isPosted' THEN datetime('now') ELSE posted_at END "
-        "WHERE id = ?",
-        (payload.status, payload.status, pid),
+        "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (payload.status, payload.status, pid, _current_account_id()),
     )
     conn.commit()
     conn.close()
@@ -216,19 +745,302 @@ def reset_all_products():
     return {"reset": True}
 
 
-# ── groups ──────────────────────────────────────────────────────────────
+# ── publishing targets ──────────────────────────────────────────────────
+@app.get("/targets", response_model=List[Target])
+def list_targets(
+    platform: Optional[str] = None,
+    kind: Optional[str] = None,
+    active: Optional[bool] = None,
+    silenced: Optional[bool] = None,
+):
+    clauses = ["COALESCE(account_id, 1) = ?"]
+    params: List[Any] = [_current_account_id()]
+    if platform:
+        clauses.append("platform = ?")
+        params.append(platform.strip().lower())
+    if kind:
+        clauses.append("kind = ?")
+        params.append(kind.strip().lower())
+    if active is not None:
+        clauses.append("COALESCE(is_active, 1) = ?")
+        params.append(1 if active else 0)
+    if silenced is not None:
+        clauses.append("COALESCE(is_silenced, 0) = ?")
+        params.append(1 if silenced else 0)
+    return query(
+        f"SELECT * FROM targets WHERE {' AND '.join(clauses)} ORDER BY id DESC",
+        tuple(params),
+    )
+
+
+@app.get("/targets/{tid}", response_model=Target)
+def get_target(tid: int):
+    return _scoped_or_404("targets", tid)
+
+
+@app.post("/targets", response_model=Target)
+def create_target(t: TargetInput):
+    active_scope = app_scope.current_scope()
+    tid = execute(
+        "INSERT INTO targets (platform, kind, name, external_id, category, location, n, "
+        "link, is_my_group, is_core, is_active, account_id, workspace_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            (t.platform or "whatsapp").lower(),
+            (t.kind or "group").lower(),
+            t.name,
+            (t.external_id or "").strip() or None,
+            t.category,
+            t.location,
+            max(1, t.n),
+            t.link,
+            1 if t.is_my_group else 0,
+            1 if t.is_core else 0,
+            1 if t.is_active else 0,
+            active_scope.account_id,
+            active_scope.workspace_id,
+        ),
+    )
+    row = query("SELECT * FROM targets WHERE id = ?", (tid,))
+    return row[0] if row else {**t.dict(), "id": tid}
+
+
+@app.patch("/targets/{tid}", response_model=Target)
+def update_target(tid: int, t: TargetInput):
+    _scoped_or_404("targets", tid)
+    execute(
+        "UPDATE targets SET platform = ?, kind = ?, name = ?, external_id = ?, "
+        "category = ?, location = ?, n = ?, link = ?, is_my_group = ?, is_core = ?, "
+        "is_active = ?, updated_at = datetime('now') "
+        "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (
+            (t.platform or "whatsapp").lower(),
+            (t.kind or "group").lower(),
+            t.name,
+            (t.external_id or "").strip() or None,
+            t.category,
+            t.location,
+            max(1, t.n),
+            t.link,
+            1 if t.is_my_group else 0,
+            1 if t.is_core else 0,
+            1 if t.is_active else 0,
+            tid,
+            _current_account_id(),
+        ),
+    )
+    return _scoped_or_404("targets", tid)
+
+
+@app.patch("/targets/{tid}/active")
+def set_target_active(tid: int, payload: dict):
+    _scoped_or_404("targets", tid)
+    execute(
+        "UPDATE targets SET is_active = ?, updated_at = datetime('now') "
+        "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (1 if payload.get("is_active") else 0, tid, _current_account_id()),
+    )
+    return {"id": tid, "is_active": bool(payload.get("is_active"))}
+
+
+@app.post("/targets/{tid}/unsilence")
+def unsilence_target(tid: int):
+    row = _scoped_or_404("targets", tid)
+    execute(
+        "UPDATE targets SET is_silenced = 0, failures = 0, silenced_at = NULL, "
+        "silence_reason = NULL, updated_at = datetime('now') "
+        "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (tid, _current_account_id()),
+    )
+    log("info", f"target '{row.get('name')}' unsilenced; it is eligible again", "api")
+    return _scoped_or_404("targets", tid)
+
+
+@app.delete("/targets/{tid}")
+def delete_target(tid: int):
+    _scoped_or_404("targets", tid)
+    execute("DELETE FROM target_collection_members WHERE target_id = ?", (tid,))
+    execute("DELETE FROM campaign_targets WHERE target_id = ?", (tid,))
+    execute(
+        "DELETE FROM targets WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (tid, _current_account_id()),
+    )
+    return {"deleted": tid}
+
+
+def _unique_target_ids(target_ids) -> List[int]:
+    existing = {
+        int(r["id"])
+        for r in query(
+            "SELECT id FROM targets WHERE COALESCE(account_id, 1) = ?",
+            (_current_account_id(),),
+        )
+    }
+    result: List[int] = []
+    seen = set()
+    for raw in target_ids or []:
+        try:
+            target_id = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if target_id in seen:
+            continue
+        seen.add(target_id)
+        if target_id in existing:
+            result.append(target_id)
+    return result
+
+
+def _target_collection_member_ids(collection_id: int) -> List[int]:
+    return [
+        int(r["target_id"])
+        for r in query(
+            "SELECT target_id FROM target_collection_members WHERE collection_id = ? "
+            "ORDER BY target_id",
+            (collection_id,),
+        )
+    ]
+
+
+def _target_collection_row(collection_id: int) -> Optional[dict]:
+    rows = query(
+        "SELECT b.*, "
+        "(SELECT COUNT(*) FROM target_collection_members m WHERE m.collection_id = b.id) AS target_count, "
+        "(SELECT COUNT(DISTINCT c.campaign_id) FROM campaign_target_collections c "
+        " WHERE c.collection_id = b.id) AS campaign_count "
+        "FROM target_collections b WHERE b.id = ? AND COALESCE(b.account_id, 1) = ?",
+        (collection_id, _current_account_id()),
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    row["target_ids"] = _target_collection_member_ids(collection_id)
+    return row
+
+
+def _validate_target_collection_payload(payload: TargetCollectionBase, exclude_id: Optional[int] = None) -> tuple[str, List[int]]:
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="target collection name is required")
+    rows = query(
+        "SELECT id FROM target_collections WHERE lower(trim(name)) = lower(trim(?)) "
+        "AND COALESCE(account_id, 1) = ?",
+        (name, _current_account_id()),
+    )
+    if any(int(r["id"]) != int(exclude_id or 0) for r in rows):
+        raise HTTPException(status_code=400, detail="a target collection with that name already exists")
+    target_ids = _unique_target_ids(payload.target_ids)
+    if not target_ids:
+        raise HTTPException(status_code=400, detail="select at least one target")
+    return name, target_ids
+
+
+def _save_target_collection_members(collection_id: int, target_ids: List[int]) -> None:
+    execute("DELETE FROM target_collection_members WHERE collection_id = ?", (collection_id,))
+    for target_id in target_ids:
+        execute(
+            "INSERT OR IGNORE INTO target_collection_members (collection_id, target_id) "
+            "VALUES (?, ?)",
+            (collection_id, target_id),
+        )
+
+
+@app.get("/target-collections", response_model=List[TargetCollection])
+def list_target_collections():
+    rows = query(
+        "SELECT b.*, "
+        "(SELECT COUNT(*) FROM target_collection_members m WHERE m.collection_id = b.id) AS target_count, "
+        "(SELECT COUNT(DISTINCT c.campaign_id) FROM campaign_target_collections c "
+        " WHERE c.collection_id = b.id) AS campaign_count "
+        "FROM target_collections b WHERE COALESCE(b.account_id, 1) = ? ORDER BY b.id DESC",
+        (_current_account_id(),),
+    )
+    for row in rows:
+        row["target_ids"] = _target_collection_member_ids(row["id"])
+    return rows
+
+
+@app.post("/target-collections", response_model=TargetCollection)
+def create_target_collection(payload: TargetCollectionBase):
+    name, target_ids = _validate_target_collection_payload(payload)
+    active_scope = app_scope.current_scope()
+    collection_platform = (payload.platform or active_scope.platform or "whatsapp").strip().lower()
+    collection_kind = (payload.kind or ("group" if collection_platform == "whatsapp" else "page")).strip().lower()
+    collection_id = execute(
+        "INSERT INTO target_collections (workspace_id, account_id, platform, kind, name, "
+        "description, created_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
+        (
+            active_scope.workspace_id,
+            active_scope.account_id,
+            collection_platform,
+            collection_kind,
+            name,
+            (payload.description or "").strip() or None,
+        ),
+    )
+    _save_target_collection_members(collection_id, target_ids)
+    row = _target_collection_row(collection_id)
+    if row:
+        return row
+    raise HTTPException(status_code=400, detail="could not create target collection")
+
+
+@app.patch("/target-collections/{collection_id}", response_model=TargetCollection)
+def update_target_collection(collection_id: int, payload: TargetCollectionBase):
+    if not _target_collection_row(collection_id):
+        raise HTTPException(status_code=404, detail="target collection not found")
+    name, target_ids = _validate_target_collection_payload(payload, exclude_id=collection_id)
+    execute(
+        "UPDATE target_collections SET name = ?, description = ?, updated_at = datetime('now') "
+        "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (name, (payload.description or "").strip() or None, collection_id, _current_account_id()),
+    )
+    _save_target_collection_members(collection_id, target_ids)
+    row = _target_collection_row(collection_id)
+    if row:
+        return row
+    raise HTTPException(status_code=404, detail="target collection not found")
+
+
+@app.delete("/target-collections/{collection_id}")
+def delete_target_collection(collection_id: int):
+    if not _target_collection_row(collection_id):
+        raise HTTPException(status_code=404, detail="target collection not found")
+    used = query(
+        "SELECT COUNT(DISTINCT campaign_id) AS c FROM campaign_target_collections "
+        "WHERE collection_id = ?",
+        (collection_id,),
+    )
+    count = int(used[0]["c"] if used else 0)
+    if count:
+        raise HTTPException(
+            status_code=409,
+            detail=f"This collection is used by {count} campaign(s); remove it from those campaigns first.",
+        )
+    execute("DELETE FROM target_collection_members WHERE collection_id = ?", (collection_id,))
+    execute("DELETE FROM target_collections WHERE id = ?", (collection_id,))
+    return {"deleted": collection_id}
+
+
+# ── groups (compatibility aliases over the canonical target store) ───────
 @app.get("/groups", response_model=List[Group])
 def list_groups():
-    return query("SELECT * FROM groups ORDER BY id DESC")
+    return query(
+        "SELECT * FROM groups WHERE COALESCE(account_id, 1) = ? ORDER BY id DESC",
+        (_current_account_id(),),
+    )
 
 
 @app.post("/groups", response_model=Group)
 def create_group(g: GroupInput):
+    active = app_scope.current_scope()
     gid = execute(
-        "INSERT INTO groups (name, category, location, n, link, is_my_group, is_core) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO targets (name, category, location, n, link, is_my_group, is_core, "
+        "platform, kind, account_id, workspace_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 'whatsapp', 'group', ?, ?)",
         (g.name, g.category, g.location, max(1, g.n), g.link,
-         1 if g.is_my_group else 0, 1 if g.is_core else 0),
+         1 if g.is_my_group else 0, 1 if g.is_core else 0,
+         active.account_id, active.workspace_id),
     )
     row = query("SELECT * FROM groups WHERE id = ?", (gid,))
     return row[0] if row else {**g.dict(), "id": gid}
@@ -236,55 +1048,72 @@ def create_group(g: GroupInput):
 
 @app.patch("/groups/{gid}")
 def update_group(gid: int, g: GroupInput):
+    _scoped_or_404("groups", gid)
     execute(
-        "UPDATE groups SET name = ?, category = ?, location = ?, n = ?, link = ?, "
-        "is_my_group = ?, is_core = ? WHERE id = ?",
+        "UPDATE targets SET name = ?, category = ?, location = ?, n = ?, link = ?, "
+        "is_my_group = ?, is_core = ? WHERE id = ? AND platform = 'whatsapp' "
+        "AND kind = 'group' AND COALESCE(account_id, 1) = ?",
         (g.name, g.category, g.location, max(1, g.n), g.link,
-         1 if g.is_my_group else 0, 1 if g.is_core else 0, gid),
+         1 if g.is_my_group else 0, 1 if g.is_core else 0, gid, _current_account_id()),
     )
     return {"id": gid}
 
 
 @app.patch("/groups/{gid}/active")
 def set_group_active(gid: int, payload: dict):
-    execute("UPDATE groups SET is_active = ? WHERE id = ?", (1 if payload.get("is_active") else 0, gid))
+    _scoped_or_404("groups", gid)
+    execute(
+        "UPDATE targets SET is_active = ? WHERE id = ? AND platform = 'whatsapp' "
+        "AND kind = 'group' AND COALESCE(account_id, 1) = ?",
+        (1 if payload.get("is_active") else 0, gid, _current_account_id()),
+    )
     return {"id": gid, "is_active": bool(payload.get("is_active"))}
 
 
 @app.post("/groups/{gid}/unsilence")
 def unsilence_group(gid: int):
-    rows = query("SELECT * FROM groups WHERE id = ?", (gid,))
-    if not rows:
-        raise HTTPException(status_code=404, detail="group not found")
+    row = _scoped_or_404("groups", gid)
     execute(
-        "UPDATE groups SET is_silenced = 0, failures = 0, silenced_at = NULL, "
-        "silence_reason = NULL WHERE id = ?",
-        (gid,),
+        "UPDATE targets SET is_silenced = 0, failures = 0, silenced_at = NULL, "
+        "silence_reason = NULL WHERE id = ? AND platform = 'whatsapp' "
+        "AND kind = 'group' AND COALESCE(account_id, 1) = ?",
+        (gid, _current_account_id()),
     )
-    log("info", f"group '{rows[0].get('name')}' unsilenced; it is eligible again", "api")
+    log("info", f"group '{row.get('name')}' unsilenced; it is eligible again", "api")
     updated = query("SELECT * FROM groups WHERE id = ?", (gid,))
     return updated[0] if updated else {"id": gid}
 
 
 @app.delete("/groups/{gid}")
 def delete_group(gid: int):
+    _scoped_or_404("groups", gid)
     # Keep live batch presets accurate: a deleted group cannot remain a member.
-    execute("DELETE FROM group_batch_members WHERE group_id = ?", (gid,))
-    execute("DELETE FROM groups WHERE id = ?", (gid,))
+    execute("DELETE FROM target_collection_members WHERE target_id = ?", (gid,))
+    execute("DELETE FROM campaign_targets WHERE target_id = ?", (gid,))
+    execute(
+        "DELETE FROM targets WHERE id = ? AND platform = 'whatsapp' AND kind = 'group' "
+        "AND COALESCE(account_id, 1) = ?",
+        (gid, _current_account_id()),
+    )
     return {"deleted": gid}
 
 
 # ── clients ─────────────────────────────────────────────────────────────
 @app.get("/clients", response_model=List[Client])
 def list_clients():
-    return query("SELECT * FROM clients ORDER BY id DESC")
+    return query(
+        "SELECT * FROM clients WHERE COALESCE(account_id, 1) = ? ORDER BY id DESC",
+        (_current_account_id(),),
+    )
 
 
 @app.post("/clients", response_model=Client)
 def create_client(c: ClientInput):
+    active = app_scope.current_scope()
     cid = execute(
-        "INSERT INTO clients (name, number, category, location, birthdays) VALUES (?, ?, ?, ?, ?)",
-        (c.name, c.number, c.category, c.location, c.birthdays),
+        "INSERT INTO clients (name, number, category, location, birthdays, account_id, workspace_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (c.name, c.number, c.category, c.location, c.birthdays, active.account_id, active.workspace_id),
     )
     row = query("SELECT * FROM clients WHERE id = ?", (cid,))
     return row[0] if row else {**c.dict(), "id": cid}
@@ -292,38 +1121,50 @@ def create_client(c: ClientInput):
 
 @app.patch("/clients/{cid}")
 def update_client(cid: int, c: ClientInput):
+    _scoped_or_404("clients", cid)
     execute(
-        "UPDATE clients SET name = ?, number = ?, category = ?, location = ?, birthdays = ? WHERE id = ?",
-        (c.name, c.number, c.category, c.location, c.birthdays, cid),
+        "UPDATE clients SET name = ?, number = ?, category = ?, location = ?, birthdays = ? "
+        "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (c.name, c.number, c.category, c.location, c.birthdays, cid, _current_account_id()),
     )
     return {"id": cid}
 
 
 @app.delete("/clients/{cid}")
 def delete_client(cid: int):
-    execute("DELETE FROM clients WHERE id = ?", (cid,))
+    _scoped_or_404("clients", cid)
+    execute(
+        "DELETE FROM clients WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (cid, _current_account_id()),
+    )
     return {"deleted": cid}
 
 
 # ── batches (shared core for groups and clients) ────────────────────────
 _BATCH_KINDS: Dict[str, Dict[str, str]] = {
     "group": {
-        "batch_table": "group_batches",
-        "member_table": "group_batch_members",
-        "member_ref": "group_id",
-        "base_table": "groups",
-        "base_ref": "group_id",
+        "batch_table": "target_collections",
+        "member_table": "target_collection_members",
+        "batch_ref": "collection_id",
+        "member_ref": "target_id",
+        "base_table": "targets",
+        "base_ref": "target_id",
         "ids_field": "group_ids",
         "label": "group",
+        "batch_where": "platform = 'whatsapp' AND kind = 'group'",
+        "base_where": "platform = 'whatsapp' AND kind = 'group'",
     },
     "client": {
         "batch_table": "client_batches",
         "member_table": "client_batch_members",
+        "batch_ref": "batch_id",
         "member_ref": "client_id",
         "base_table": "clients",
         "base_ref": "client_id",
         "ids_field": "client_ids",
         "label": "client",
+        "batch_where": "",
+        "base_where": "",
     },
 }
 
@@ -340,7 +1181,8 @@ def _batch_member_ids(kind: str, batch_id: int) -> List[int]:
     return [
         int(r["member"])
         for r in query(
-            f"SELECT {cfg['member_ref']} AS member FROM {cfg['member_table']} WHERE batch_id = ? ORDER BY member",
+            f"SELECT {cfg['member_ref']} AS member FROM {cfg['member_table']} "
+            f"WHERE {cfg['batch_ref']} = ? ORDER BY member",
             (batch_id,),
         )
     ]
@@ -348,7 +1190,14 @@ def _batch_member_ids(kind: str, batch_id: int) -> List[int]:
 
 def _unique_existing_batch_members(kind: str, member_ids) -> List[int]:
     cfg = _kind_cfg(kind)
-    existing = {int(r["id"]) for r in query(f"SELECT id FROM {cfg['base_table']}")}
+    extra = f" AND {cfg['base_where']}" if cfg.get("base_where") else ""
+    existing = {
+        int(r["id"])
+        for r in query(
+            f"SELECT id FROM {cfg['base_table']} WHERE COALESCE(account_id, 1) = ?{extra}",
+            (_current_account_id(),),
+        )
+    }
     result: List[int] = []
     seen = set()
     for raw in member_ids or []:
@@ -366,19 +1215,22 @@ def _unique_existing_batch_members(kind: str, member_ids) -> List[int]:
 
 def _save_batch_members(kind: str, batch_id: int, member_ids) -> None:
     cfg = _kind_cfg(kind)
-    execute(f"DELETE FROM {cfg['member_table']} WHERE batch_id = ?", (batch_id,))
+    execute(f"DELETE FROM {cfg['member_table']} WHERE {cfg['batch_ref']} = ?", (batch_id,))
     for member_id in _unique_existing_batch_members(kind, member_ids):
         execute(
-            f"INSERT OR IGNORE INTO {cfg['member_table']} (batch_id, {cfg['member_ref']}) VALUES (?, ?)",
+            f"INSERT OR IGNORE INTO {cfg['member_table']} "
+            f"({cfg['batch_ref']}, {cfg['member_ref']}) VALUES (?, ?)",
             (batch_id, member_id),
         )
 
 
 def _batch_name_taken(kind: str, name: str, exclude_id: Optional[int] = None) -> bool:
     cfg = _kind_cfg(kind)
+    extra = f" AND {cfg['batch_where']}" if cfg.get("batch_where") else ""
     rows = query(
-        f"SELECT id FROM {cfg['batch_table']} WHERE lower(trim(name)) = lower(trim(?))",
-        (name,),
+        f"SELECT id FROM {cfg['batch_table']} WHERE lower(trim(name)) = lower(trim(?)) "
+        f"AND COALESCE(account_id, 1) = ?{extra}",
+        (name, _current_account_id()),
     )
     if exclude_id is None:
         return bool(rows)
@@ -392,8 +1244,8 @@ def _get_batch(kind: str, batch_id: int) -> Optional[dict]:
             "(SELECT COUNT(*) FROM group_batch_members m WHERE m.batch_id = b.id) AS group_count, "
             "(SELECT COUNT(DISTINCT cgb.campaign_id) FROM campaign_group_batches cgb "
             " WHERE cgb.batch_id = b.id) AS campaign_count "
-            "FROM group_batches b WHERE b.id = ?",
-            (batch_id,),
+            "FROM group_batches b WHERE b.id = ? AND COALESCE(b.account_id, 1) = ?",
+            (batch_id, _current_account_id()),
         )
         if not rows:
             return None
@@ -404,8 +1256,8 @@ def _get_batch(kind: str, batch_id: int) -> Optional[dict]:
         "SELECT b.*, "
         "(SELECT COUNT(*) FROM client_batch_members m WHERE m.batch_id = b.id) AS client_count, "
         "0 AS use_count "
-        "FROM client_batches b WHERE b.id = ?",
-        (batch_id,),
+        "FROM client_batches b WHERE b.id = ? AND COALESCE(b.account_id, 1) = ?",
+        (batch_id, _current_account_id()),
     )
     if not rows:
         return None
@@ -430,7 +1282,7 @@ def _validate_batch_payload_core(kind: str, base, exclude_id: Optional[int] = No
 
 @app.get("/group-batches", response_model=List[GroupBatch])
 def list_group_batches():
-    rows = query(_batch_list_sql("group"))
+    rows = query(_batch_list_sql("group"), (_current_account_id(),))
     for row in rows:
         row["group_ids"] = _batch_member_ids("group", row["id"])
     return rows
@@ -438,7 +1290,7 @@ def list_group_batches():
 
 @app.get("/client-batches", response_model=List[ClientBatch])
 def list_client_batches():
-    rows = query(_batch_list_sql("client"))
+    rows = query(_batch_list_sql("client"), (_current_account_id(),))
     for row in rows:
         row["client_ids"] = _batch_member_ids("client", row["id"])
     return rows
@@ -451,23 +1303,24 @@ def _batch_list_sql(kind: str) -> str:
             "(SELECT COUNT(*) FROM group_batch_members m WHERE m.batch_id = b.id) AS group_count, "
             "(SELECT COUNT(DISTINCT cgb.campaign_id) FROM campaign_group_batches cgb "
             " WHERE cgb.batch_id = b.id) AS campaign_count "
-            "FROM group_batches b ORDER BY b.id DESC"
+            "FROM group_batches b WHERE COALESCE(b.account_id, 1) = ? ORDER BY b.id DESC"
         )
     return (
         "SELECT b.*, "
         "(SELECT COUNT(*) FROM client_batch_members m WHERE m.batch_id = b.id) AS client_count, "
         "0 AS use_count "
-        "FROM client_batches b ORDER BY b.id DESC"
+        "FROM client_batches b WHERE COALESCE(b.account_id, 1) = ? ORDER BY b.id DESC"
     )
 
 
 @app.post("/group-batches", response_model=GroupBatch)
 def create_group_batch(b: GroupBatchBase):
     name, group_ids = _validate_batch_payload_core("group", b)
+    active = app_scope.current_scope()
     bid = execute(
-        "INSERT INTO group_batches (name, description, created_at) "
-        "VALUES (?, ?, datetime('now'))",
-        (name, (b.description or "").strip() or None),
+        "INSERT INTO target_collections (name, description, platform, kind, created_at, "
+        "account_id, workspace_id) VALUES (?, ?, 'whatsapp', 'group', datetime('now'), ?, ?)",
+        (name, (b.description or "").strip() or None, active.account_id, active.workspace_id),
     )
     _save_batch_members("group", bid, group_ids)
     row = _get_batch("group", bid)
@@ -479,10 +1332,11 @@ def create_group_batch(b: GroupBatchBase):
 @app.post("/client-batches", response_model=ClientBatch)
 def create_client_batch(b: ClientBatchBase):
     name, client_ids = _validate_batch_payload_core("client", b)
+    active = app_scope.current_scope()
     bid = execute(
-        "INSERT INTO client_batches (name, description, created_at) "
-        "VALUES (?, ?, datetime('now'))",
-        (name, (b.description or "").strip() or None),
+        "INSERT INTO client_batches (name, description, created_at, account_id, workspace_id) "
+        "VALUES (?, ?, datetime('now'), ?, ?)",
+        (name, (b.description or "").strip() or None, active.account_id, active.workspace_id),
     )
     _save_batch_members("client", bid, client_ids)
     row = _get_batch("client", bid)
@@ -497,8 +1351,8 @@ def update_group_batch(batch_id: int, b: GroupBatchBase):
         raise HTTPException(status_code=404, detail="group batch not found")
     name, group_ids = _validate_batch_payload_core("group", b, exclude_id=batch_id)
     execute(
-        "UPDATE group_batches SET name = ?, description = ?, updated_at = datetime('now') "
-        "WHERE id = ?",
+        "UPDATE target_collections SET name = ?, description = ?, updated_at = datetime('now') "
+        "WHERE id = ? AND platform = 'whatsapp' AND kind = 'group'",
         (name, (b.description or "").strip() or None, batch_id),
     )
     _save_batch_members("group", batch_id, group_ids)
@@ -530,7 +1384,8 @@ def delete_group_batch(batch_id: int):
     if not _get_batch("group", batch_id):
         raise HTTPException(status_code=404, detail="group batch not found")
     used = query(
-        "SELECT COUNT(DISTINCT campaign_id) AS c FROM campaign_group_batches WHERE batch_id = ?",
+        "SELECT COUNT(DISTINCT campaign_id) AS c FROM campaign_target_collections "
+        "WHERE collection_id = ?",
         (batch_id,),
     )
     count = int(used[0]["c"] if used else 0)
@@ -539,8 +1394,11 @@ def delete_group_batch(batch_id: int):
             status_code=409,
             detail=f"This batch is used by {count} campaign(s); remove it from those campaigns first.",
         )
-    execute("DELETE FROM group_batch_members WHERE batch_id = ?", (batch_id,))
-    execute("DELETE FROM group_batches WHERE id = ?", (batch_id,))
+    execute("DELETE FROM target_collection_members WHERE collection_id = ?", (batch_id,))
+    execute(
+        "DELETE FROM target_collections WHERE id = ? AND platform = 'whatsapp' AND kind = 'group'",
+        (batch_id,),
+    )
     return {"deleted": batch_id}
 
 
@@ -590,18 +1448,80 @@ def _requested_client_ids(c: CampaignInput) -> List[int]:
     return [c.client_id] if c.client_id else []
 
 
+def _campaign_target_ids(campaign_id: int) -> List[int]:
+    return [
+        int(r["target_id"])
+        for r in query(
+            "SELECT target_id FROM campaign_targets WHERE campaign_id = ? ORDER BY target_id",
+            (campaign_id,),
+        )
+    ]
+
+
+def _save_campaign_targets(campaign_id: int, target_ids) -> None:
+    execute("DELETE FROM campaign_targets WHERE campaign_id = ?", (campaign_id,))
+    seen = set()
+    for raw in target_ids or []:
+        try:
+            target_id = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if target_id in seen:
+            continue
+        seen.add(target_id)
+        execute(
+            "INSERT OR IGNORE INTO campaign_targets (campaign_id, target_id) VALUES (?, ?)",
+            (campaign_id, target_id),
+        )
+
+
+def _requested_target_ids(c: CampaignInput, scope: str) -> List[int]:
+    if c.campaign_type != "product_group" or scope in ("all", "batch", "collection"):
+        return []
+    result: List[int] = []
+    seen = set()
+    raw_ids = c.target_ids
+    if raw_ids is None and c.group_id:
+        raw_ids = [c.group_id]
+    for raw in raw_ids or []:
+        try:
+            target_id = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if target_id in seen:
+            continue
+        seen.add(target_id)
+        result.append(target_id)
+    return result
+
+
+def _validate_target_ids(target_ids: List[int]) -> None:
+    if not target_ids:
+        raise HTTPException(status_code=400, detail="select at least one target")
+    existing = {
+        int(r["id"])
+        for r in query(
+            "SELECT id FROM targets WHERE COALESCE(account_id, 1) = ?",
+            (_current_account_id(),),
+        )
+    }
+    if any(target_id not in existing for target_id in target_ids):
+        raise HTTPException(status_code=400, detail="one or more targets were not found")
+
+
 def _campaign_batch_ids(campaign_id: int) -> List[int]:
     return [
-        r["batch_id"]
+        int(r["collection_id"])
         for r in query(
-            "SELECT batch_id FROM campaign_group_batches WHERE campaign_id = ? ORDER BY batch_id",
+            "SELECT collection_id FROM campaign_target_collections "
+            "WHERE campaign_id = ? ORDER BY collection_id",
             (campaign_id,),
         )
     ]
 
 
 def _save_campaign_batches(campaign_id: int, batch_ids) -> None:
-    execute("DELETE FROM campaign_group_batches WHERE campaign_id = ?", (campaign_id,))
+    execute("DELETE FROM campaign_target_collections WHERE campaign_id = ?", (campaign_id,))
     seen = set()
     for raw in batch_ids or []:
         try:
@@ -612,17 +1532,19 @@ def _save_campaign_batches(campaign_id: int, batch_ids) -> None:
             continue
         seen.add(batch_id)
         execute(
-            "INSERT OR IGNORE INTO campaign_group_batches (campaign_id, batch_id) VALUES (?, ?)",
+            "INSERT OR IGNORE INTO campaign_target_collections (campaign_id, collection_id) "
+            "VALUES (?, ?)",
             (campaign_id, batch_id),
         )
 
 
 def _requested_batch_ids(c: CampaignInput, scope: str) -> List[int]:
-    if c.campaign_type != "product_group" or scope != "batch":
+    if c.campaign_type != "product_group" or scope not in ("batch", "collection"):
         return []
+    raw_ids = c.collection_ids if c.collection_ids is not None else c.batch_ids
     result: List[int] = []
     seen = set()
-    for raw in c.batch_ids or []:
+    for raw in raw_ids or []:
         if raw is None:
             continue
         batch_id = int(raw)
@@ -635,18 +1557,30 @@ def _requested_batch_ids(c: CampaignInput, scope: str) -> List[int]:
 
 def _validate_batch_ids(batch_ids: List[int]) -> None:
     if not batch_ids:
-        raise HTTPException(status_code=400, detail="select at least one group batch")
-    existing = {r["id"] for r in query("SELECT id FROM group_batches")}
+        raise HTTPException(status_code=400, detail="select at least one target collection")
+    existing = {
+        int(r["id"])
+        for r in query(
+            "SELECT id FROM target_collections WHERE COALESCE(account_id, 1) = ? "
+            "AND platform = 'whatsapp' AND kind = 'group'",
+            (_current_account_id(),),
+        )
+    }
     if any(batch_id not in existing for batch_id in batch_ids):
-        raise HTTPException(status_code=400, detail="one or more group batches were not found")
+        raise HTTPException(status_code=400, detail="one or more target collections were not found")
 
 
 @app.get("/campaigns", response_model=List[Campaign])
 def list_campaigns():
-    rows = query("SELECT * FROM campaigns ORDER BY id DESC")
+    rows = query(
+        "SELECT * FROM campaigns WHERE COALESCE(account_id, 1) = ? ORDER BY id DESC",
+        (_current_account_id(),),
+    )
     for row in rows:
         row["client_ids"] = _campaign_client_ids(row["id"])
         row["batch_ids"] = _campaign_batch_ids(row["id"])
+        row["target_ids"] = _campaign_target_ids(row["id"])
+        row["collection_ids"] = row["batch_ids"]
     return rows
 
 
@@ -664,16 +1598,22 @@ def create_campaign(c: CampaignInput):
     # Link campaigns always move through all eligible target groups; they never
     # use a single fixed group and never pick a product.
     scope = "all" if c.campaign_type == "myGroupLink" else (c.target_scope or "single")
+    target_ids = _requested_target_ids(c, scope)
     batch_ids = _requested_batch_ids(c, scope)
-    if c.campaign_type == "product_group" and scope == "batch":
-        _validate_batch_ids(batch_ids)
+    if c.campaign_type == "product_group":
+        if scope in ("single", "selected"):
+            _validate_target_ids(target_ids)
+        elif scope in ("batch", "collection"):
+            _validate_batch_ids(batch_ids)
     auto_product = 0 if c.campaign_type == "myGroupLink" else (1 if c.auto_product else 0)
-    group_id = None if scope == "batch" else c.group_id
+    group_id = target_ids[0] if len(target_ids) == 1 else None
+    active = app_scope.current_scope()
     cid = execute(
         "INSERT INTO campaigns (name, campaign_type, product_id, group_id, client_id, my_group_link, "
         "scheduled_time, status, rePost, repeatPost, frequency, repeat_day, repeat_time, "
-        "target_scope, auto_product, batch_size, duration_minutes, capture_replies, capture_dwell_seconds) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, 'isScheduledFor', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "target_scope, auto_product, batch_size, duration_minutes, capture_replies, capture_dwell_seconds, "
+        "account_id, workspace_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 'isScheduledFor', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             c.name, c.campaign_type, c.product_id, group_id,
             client_ids[0] if len(client_ids) == 1 else None,
@@ -682,9 +1622,11 @@ def create_campaign(c: CampaignInput):
             c.repeat_day, c.repeat_time, scope,
             auto_product, max(0, c.batch_size), max(5, c.duration_minutes),
             1 if c.capture_replies else 0, max(0, min(600, int(c.capture_dwell_seconds or 0))),
+            active.account_id, active.workspace_id,
         ),
     )
     _save_campaign_clients(cid, client_ids)
+    _save_campaign_targets(cid, target_ids)
     _save_campaign_batches(cid, batch_ids)
     # A changed target scope/batch size starts a fresh coverage cycle.
     execute(
@@ -702,15 +1644,19 @@ def create_campaign(c: CampaignInput):
     if row:
         row[0]["client_ids"] = client_ids
         row[0]["batch_ids"] = batch_ids
+        row[0]["target_ids"] = target_ids
+        row[0]["collection_ids"] = batch_ids
         return row[0]
     return {
         **c.dict(), "id": cid, "status": "isScheduledFor", "posts_sent": 0,
         "client_ids": client_ids, "batch_ids": batch_ids,
+        "target_ids": target_ids, "collection_ids": batch_ids,
     }
 
 
 @app.patch("/campaigns/{cid}")
 def update_campaign(cid: int, c: CampaignInput):
+    _scoped_or_404("campaigns", cid)
     scheduled = _normalise_time(c.scheduled_time) if c.scheduled_time else None
     frequency = (c.frequency or "").lower() or None
     if c.repeatPost and frequency not in ("daily", "weekly", "monthly"):
@@ -719,16 +1665,21 @@ def update_campaign(cid: int, c: CampaignInput):
     if c.campaign_type == "product_client" and c.target_scope != "all" and not client_ids:
         raise HTTPException(status_code=400, detail="select at least one client")
     scope = "all" if c.campaign_type == "myGroupLink" else (c.target_scope or "single")
+    target_ids = _requested_target_ids(c, scope)
     batch_ids = _requested_batch_ids(c, scope)
-    if c.campaign_type == "product_group" and scope == "batch":
-        _validate_batch_ids(batch_ids)
+    if c.campaign_type == "product_group":
+        if scope in ("single", "selected"):
+            _validate_target_ids(target_ids)
+        elif scope in ("batch", "collection"):
+            _validate_batch_ids(batch_ids)
     auto_product = 0 if c.campaign_type == "myGroupLink" else (1 if c.auto_product else 0)
-    group_id = None if scope == "batch" else c.group_id
+    group_id = target_ids[0] if len(target_ids) == 1 else None
     execute(
         "UPDATE campaigns SET name = ?, campaign_type = ?, product_id = ?, group_id = ?, "
         "client_id = ?, my_group_link = ?, scheduled_time = ?, rePost = ?, repeatPost = ?, "
         "frequency = ?, repeat_day = ?, repeat_time = ?, target_scope = ?, auto_product = ?, "
-        "batch_size = ?, duration_minutes = ?, capture_replies = ?, capture_dwell_seconds = ? WHERE id = ?",
+        "batch_size = ?, duration_minutes = ?, capture_replies = ?, capture_dwell_seconds = ? "
+        "WHERE id = ? AND COALESCE(account_id, 1) = ?",
         (
             c.name, c.campaign_type, c.product_id, group_id,
             client_ids[0] if len(client_ids) == 1 else None,
@@ -736,10 +1687,12 @@ def update_campaign(cid: int, c: CampaignInput):
             scheduled, 1 if c.rePost else 0, 1 if c.repeatPost else 0, frequency,
             c.repeat_day, c.repeat_time, scope,
             auto_product, max(0, c.batch_size), max(5, c.duration_minutes),
-            1 if c.capture_replies else 0, max(0, min(600, int(c.capture_dwell_seconds or 0))), cid,
+            1 if c.capture_replies else 0, max(0, min(600, int(c.capture_dwell_seconds or 0))),
+            cid, _current_account_id(),
         ),
     )
     _save_campaign_clients(cid, client_ids)
+    _save_campaign_targets(cid, target_ids)
     _save_campaign_batches(cid, batch_ids)
     # A changed target scope/batch size starts a fresh coverage cycle.
     execute(
@@ -753,16 +1706,24 @@ def update_campaign(cid: int, c: CampaignInput):
     sync_campaign_schedule(cid)
     set_campaign_pending_product(cid)
     refresh_pending_products()
-    return {"id": cid, "client_ids": client_ids, "batch_ids": batch_ids}
+    return {
+        "id": cid,
+        "client_ids": client_ids,
+        "batch_ids": batch_ids,
+        "target_ids": target_ids,
+        "collection_ids": batch_ids,
+    }
 
 
 @app.delete("/campaigns/{cid}")
 def delete_campaign(cid: int):
+    _scoped_or_404("campaigns", cid)
     cancel_campaign(cid)
     stop_bot()
     execute("DELETE FROM schedules WHERE campaign_id = ?", (cid,))
     execute("DELETE FROM campaign_clients WHERE campaign_id = ?", (cid,))
-    execute("DELETE FROM campaign_group_batches WHERE campaign_id = ?", (cid,))
+    execute("DELETE FROM campaign_targets WHERE campaign_id = ?", (cid,))
+    execute("DELETE FROM campaign_target_collections WHERE campaign_id = ?", (cid,))
     execute("DELETE FROM campaign_posts WHERE campaign_id = ?", (cid,))
     execute(
         "DELETE FROM app_meta WHERE key IN (?, ?, ?)",
@@ -780,30 +1741,36 @@ def delete_campaign(cid: int):
 @app.post("/campaigns/{cid}/start")
 def start_campaign(cid: int, background: BackgroundTasks):
     conn = get_conn()
-    row = conn.execute("SELECT * FROM campaigns WHERE id = ?", (cid,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM campaigns WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (cid, _current_account_id()),
+    ).fetchone()
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="campaign not found")
     campaign = dict(row)
     if campaign["status"] == "isRunning":
         return {"id": cid, "status": "isRunning", "message": "already running"}
-    if not try_claim_campaign(cid):
+    warning = concurrent_run_warning()
+    if not try_claim_campaign(cid, _current_account_id()):
         when = defer_campaign(cid)
         return {
             "id": cid,
             "status": "isBusy",
-            "message": f"Another campaign is running. This campaign was moved to the next free slot: {when}.",
+            "message": (
+                "Another campaign is running on this account. This campaign was moved "
+                f"to the next free slot: {when}."
+            ),
             "next_run_at": when,
         }
-    background.add_task(run_campaign, cid)
-    return {"id": cid, "status": "isRunning"}
+    background.add_task(run_campaign, cid, _current_account_id())
+    return {"id": cid, "status": "isRunning", "warning": warning}
 
 
 @app.post("/campaigns/{cid}/stop")
 def stop_campaign(cid: int):
-    # Cooperative cancel + hard kill: the runner notices the event for its
-    # bookkeeping, and force_kill_browser_processes tears down Chromium
-    # immediately instead of waiting on a graceful close.
+    # Cooperative cancel + hard kill for this account's profile only.
+    _scoped_or_404("campaigns", cid)
     cancel_campaign(cid)
     stop_bot()
     return {"id": cid, "status": "isPosted", "message": "stopping"}
@@ -811,6 +1778,7 @@ def stop_campaign(cid: int):
 
 @app.post("/campaigns/{cid}/cancel")
 def cancel_campaign_endpoint(cid: int):
+    _scoped_or_404("campaigns", cid)
     cancel_campaign(cid)
     stop_bot()
     return {"id": cid, "status": "isPosted", "message": "cancelled"}
@@ -818,7 +1786,13 @@ def cancel_campaign_endpoint(cid: int):
 
 @app.get("/campaigns/{cid}/busy")
 def campaign_busy(cid: int):
-    return {"id": cid, "busy": is_any_campaign_running(), "recommendation": get_busy_recommendation()}
+    _scoped_or_404("campaigns", cid)
+    return {
+        "id": cid,
+        "busy": is_any_campaign_running(),
+        "recommendation": get_busy_recommendation(),
+        "warning": concurrent_run_warning(),
+    }
 
 
 @app.post("/admin/kill-server")
@@ -831,7 +1805,7 @@ def kill_server():
     def _die():
         time.sleep(0.5)
         try:
-            stop_bot()
+            stop_all_bots()
         except Exception:
             pass
         os._exit(0)
@@ -1052,9 +2026,9 @@ def market_review_queue(limit: int = 50):
         "SELECT m.id, m.group_id, g.name AS group_name, m.sender, m.text, "
         "       m.captured_at, m.intent, m.sentiment, m.topics "
         "FROM group_messages m LEFT JOIN groups g ON g.id = m.group_id "
-        "WHERE m.spam_flag = 1 AND m.reviewed = 0 "
+        "WHERE m.spam_flag = 1 AND m.reviewed = 0 AND COALESCE(m.account_id, 1) = ? "
         "ORDER BY m.captured_at DESC LIMIT ?",
-        (limit,),
+        (_current_account_id(), limit),
     )
 
 
@@ -1062,11 +2036,23 @@ def market_review_queue(limit: int = 50):
 def market_review_message(mid: int, payload: dict):
     action = str((payload or {}).get("action") or "").lower()
     if action == "spam":
-        execute("UPDATE group_messages SET spam_flag = 1, reviewed = 1 WHERE id = ?", (mid,))
+        execute(
+            "UPDATE group_messages SET spam_flag = 1, reviewed = 1 "
+            "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+            (mid, _current_account_id()),
+        )
     elif action == "clean":
-        execute("UPDATE group_messages SET spam_flag = 0, reviewed = 1 WHERE id = ?", (mid,))
+        execute(
+            "UPDATE group_messages SET spam_flag = 0, reviewed = 1 "
+            "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+            (mid, _current_account_id()),
+        )
     elif action == "keep":
-        execute("UPDATE group_messages SET reviewed = 1 WHERE id = ?", (mid,))
+        execute(
+            "UPDATE group_messages SET reviewed = 1 "
+            "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+            (mid, _current_account_id()),
+        )
     else:
         raise HTTPException(status_code=400, detail="action must be spam|clean|keep")
     return {"ok": True}
@@ -1080,8 +2066,9 @@ def market_unclassified_queue(limit: int = 50):
         "       m.captured_at, m.intent, m.sentiment, m.topics "
         "FROM group_messages m LEFT JOIN groups g ON g.id = m.group_id "
         "WHERE m.intent = 'unclassified' AND m.reviewed = 0 "
+        "AND COALESCE(m.account_id, 1) = ? "
         "ORDER BY m.captured_at DESC LIMIT ?",
-        (limit,),
+        (_current_account_id(), limit),
     )
 
 
@@ -1090,7 +2077,11 @@ def market_classify_message(mid: int, payload: dict):
     intent = str((payload or {}).get("intent") or "").lower()
     if intent not in _VALID_INTENTS:
         raise HTTPException(status_code=400, detail=f"intent must be one of {', '.join(_VALID_INTENTS)}")
-    execute("UPDATE group_messages SET intent = ?, reviewed = 1 WHERE id = ?", (intent, mid))
+    execute(
+        "UPDATE group_messages SET intent = ?, reviewed = 1 "
+        "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (intent, mid, _current_account_id()),
+    )
     return {"ok": True}
 
 
@@ -1100,13 +2091,18 @@ def market_vault_list():
         "SELECT v.id, v.normalized_link, v.source, v.group_id, g.name AS group_name, "
         "       v.first_seen, v.last_seen, v.seen_count "
         "FROM group_link_vault v LEFT JOIN groups g ON g.id = v.group_id "
-        "ORDER BY v.last_seen DESC LIMIT 200"
+        "WHERE COALESCE(v.account_id, 1) = ? "
+        "ORDER BY v.last_seen DESC LIMIT 200",
+        (_current_account_id(),),
     )
 
 
 @app.delete("/market/vault/{vid}")
 def market_vault_delete(vid: int):
-    execute("DELETE FROM group_link_vault WHERE id = ?", (vid,))
+    execute(
+        "DELETE FROM group_link_vault WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (vid, _current_account_id()),
+    )
     return {"deleted": vid}
 
 
@@ -1137,7 +2133,10 @@ def _product_payload(run: dict) -> Optional[dict]:
         return None
     payload = {"id": pid, "name": name, "link": None, "has_media": False}
     if pid:
-        rows = query("SELECT link, media_url FROM products WHERE id = ?", (pid,))
+        rows = query(
+            "SELECT link, media_url FROM products WHERE id = ? AND COALESCE(account_id, 1) = ?",
+            (pid, _current_account_id()),
+        )
         if rows:
             payload["link"] = rows[0].get("link")
             payload["has_media"] = bool(rows[0].get("media_url"))
@@ -1183,8 +2182,9 @@ def _current_target_payload(run: dict) -> Optional[dict]:
     }
     if payload["type"] == "group" and payload["id"]:
         groups = query(
-            "SELECT failures, total_misses, isPostedProductToday, n, is_silenced FROM groups WHERE id = ?",
-            (payload["id"],),
+            "SELECT failures, total_misses, isPostedProductToday, n, is_silenced FROM groups "
+            "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+            (payload["id"], _current_account_id()),
         )
         if groups:
             g = groups[0]
@@ -1202,7 +2202,10 @@ def _run_payload(run: dict, include_preview: bool = True) -> dict:
     product = _product_payload(run)
     preview_count = 0
     if include_preview:
-        campaigns = query("SELECT * FROM campaigns WHERE id = ?", (run["campaign_id"],))
+        campaigns = query(
+            "SELECT * FROM campaigns WHERE id = ? AND COALESCE(account_id, 1) = ?",
+            (run["campaign_id"], _current_account_id()),
+        )
         if campaigns:
             try:
                 preview_count = len(preview_remaining(campaigns[0], run_id=run["id"]))
@@ -1298,7 +2301,10 @@ def live_run_events(run_id: int, after_id: int = 0, limit: int = 200):
 
 @app.get("/live/campaigns/{cid}/remaining")
 def live_campaign_remaining(cid: int):
-    campaigns = query("SELECT * FROM campaigns WHERE id = ?", (cid,))
+    campaigns = query(
+        "SELECT * FROM campaigns WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (cid, _current_account_id()),
+    )
     if not campaigns:
         raise HTTPException(status_code=404, detail="campaign not found")
     run = run_state.get_active_run(campaign_id=cid)
@@ -1349,7 +2355,12 @@ def get_live_db():
     # App-wide convention: SQLite datetime('now') is UTC. Match it, or rate windows skew.
     cutoff_60 = (datetime.utcnow() - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
 
-    rows = query("SELECT * FROM campaign_runs ORDER BY id DESC LIMIT 1")
+    aid = _current_account_id()
+    rows = query(
+        "SELECT * FROM campaign_runs WHERE COALESCE(account_id, 1) = ? "
+        "ORDER BY id DESC LIMIT 1",
+        (aid,),
+    )
     latest = rows[0] if rows else None
     is_active = bool(latest) and str(latest.get("status") or "") in ACTIVE_RUN_STATUSES
 
@@ -1381,8 +2392,8 @@ def get_live_db():
         else 0
     )
     logs_1m = int(query(
-        "SELECT COUNT(*) AS c FROM logs WHERE created_at >= ?",
-        (cutoff_60,),
+        "SELECT COUNT(*) AS c FROM logs WHERE created_at >= ? AND COALESCE(account_id, 1) = ?",
+        (cutoff_60, aid),
     )[0]["c"])
 
     total = int(latest.get("total_targets") or 0) if latest else 0
@@ -1394,7 +2405,10 @@ def get_live_db():
     preview = 0
     if latest:
         try:
-            campaigns = query("SELECT * FROM campaigns WHERE id = ?", (latest["campaign_id"],))
+            campaigns = query(
+                "SELECT * FROM campaigns WHERE id = ? AND COALESCE(account_id, 1) = ?",
+                (latest["campaign_id"], aid),
+            )
             if campaigns:
                 preview = len(preview_remaining(campaigns[0], run_id=latest["id"]))
         except Exception:
@@ -1456,8 +2470,13 @@ def get_live_db():
     except OSError:
         db_bytes = 0
 
-    def _count(sql: str) -> int:
-        return int(query(sql)[0]["c"])
+    def _count(table: str) -> int:
+        return int(
+            query(
+                f"SELECT COUNT(*) AS c FROM {table} WHERE COALESCE(account_id, 1) = ?",
+                (aid,),
+            )[0]["c"]
+        )
 
     pools = [
         LiveDbHealth(id="whatsapp", label="WhatsApp session", status=wa[0], percent=wa[1], detail=wa[2]),
@@ -1535,10 +2554,10 @@ def get_live_db():
         steps=step_rows,
         db={
             "bytes": db_bytes,
-            "log_rows": _count("SELECT COUNT(*) AS c FROM logs"),
-            "run_rows": _count("SELECT COUNT(*) AS c FROM campaign_runs"),
-            "target_rows": _count("SELECT COUNT(*) AS c FROM campaign_run_targets"),
-            "event_rows": _count("SELECT COUNT(*) AS c FROM campaign_run_events"),
+            "log_rows": _count("logs"),
+            "run_rows": _count("campaign_runs"),
+            "target_rows": _count("campaign_run_targets"),
+            "event_rows": _count("campaign_run_events"),
             "events_rate_1m": events_rate,
             "logs_rate_1m": logs_1m,
         },
@@ -1663,7 +2682,8 @@ def list_schedules():
     return query(
         "SELECT s.*, c.name AS campaign_name, c.frequency AS frequency, c.repeatPost AS repeatPost "
         "FROM schedules s LEFT JOIN campaigns c ON c.id = s.campaign_id "
-        "ORDER BY s.start_time"
+        "WHERE COALESCE(s.account_id, 1) = ? ORDER BY s.start_time",
+        (_current_account_id(),),
     )
 
 
@@ -1674,6 +2694,7 @@ def _normalise_time(value: str) -> str:
 
 @app.post("/schedules", response_model=Schedule)
 def create_schedule(s: ScheduleBase):
+    _scoped_or_404("campaigns", s.campaign_id)
     start_time = _normalise_time(s.start_time)
     end_time = _normalise_time(s.end_time)
     if not check_schedule_conflicts(start_time, end_time):
@@ -1683,14 +2704,19 @@ def create_schedule(s: ScheduleBase):
     if not start or not end or end <= start:
         raise HTTPException(status_code=400, detail="end time must be after start time")
     execute(
-        "UPDATE campaigns SET scheduled_time = ?, duration_minutes = ?, next_run_at = ? WHERE id = ?",
-        (fmt_dt(start), int((end - start).total_seconds() // 60), fmt_dt(start), s.campaign_id),
+        "UPDATE campaigns SET scheduled_time = ?, duration_minutes = ?, next_run_at = ? "
+        "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (
+            fmt_dt(start), int((end - start).total_seconds() // 60), fmt_dt(start),
+            s.campaign_id, _current_account_id(),
+        ),
     )
     sync_campaign_schedule(s.campaign_id)
     row = query(
         "SELECT s.*, c.name AS campaign_name, c.frequency AS frequency, c.repeatPost AS repeatPost "
-        "FROM schedules s LEFT JOIN campaigns c ON c.id = s.campaign_id WHERE s.campaign_id = ?",
-        (s.campaign_id,),
+        "FROM schedules s LEFT JOIN campaigns c ON c.id = s.campaign_id WHERE s.campaign_id = ? "
+        "AND COALESCE(s.account_id, 1) = ?",
+        (s.campaign_id, _current_account_id()),
     )
     if row:
         return row[0]
@@ -1699,6 +2725,8 @@ def create_schedule(s: ScheduleBase):
 
 @app.patch("/schedules/{sid}")
 def update_schedule(sid: int, s: ScheduleBase):
+    _scoped_or_404("schedules", sid)
+    _scoped_or_404("campaigns", s.campaign_id)
     start_time = _normalise_time(s.start_time)
     end_time = _normalise_time(s.end_time)
     if not check_schedule_conflicts(start_time, end_time, exclude_schedule_id=sid):
@@ -1708,8 +2736,12 @@ def update_schedule(sid: int, s: ScheduleBase):
     if not start or not end or end <= start:
         raise HTTPException(status_code=400, detail="end time must be after start time")
     execute(
-        "UPDATE campaigns SET scheduled_time = ?, duration_minutes = ?, next_run_at = ? WHERE id = ?",
-        (fmt_dt(start), int((end - start).total_seconds() // 60), fmt_dt(start), s.campaign_id),
+        "UPDATE campaigns SET scheduled_time = ?, duration_minutes = ?, next_run_at = ? "
+        "WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (
+            fmt_dt(start), int((end - start).total_seconds() // 60), fmt_dt(start),
+            s.campaign_id, _current_account_id(),
+        ),
     )
     sync_campaign_schedule(s.campaign_id)
     return {"id": sid}
@@ -1717,8 +2749,12 @@ def update_schedule(sid: int, s: ScheduleBase):
 
 @app.delete("/schedules/{sid}")
 def delete_schedule(sid: int):
+    _scoped_or_404("schedules", sid)
     conn = get_conn()
-    row = conn.execute("SELECT campaign_id FROM schedules WHERE id = ?", (sid,)).fetchone()
+    row = conn.execute(
+        "SELECT campaign_id FROM schedules WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (sid, _current_account_id()),
+    ).fetchone()
     conn.close()
     if row:
         execute(
@@ -1732,13 +2768,26 @@ def delete_schedule(sid: int):
 # ── analytics ───────────────────────────────────────────────────────────
 @app.get("/analytics")
 def get_analytics():
+    aid = _current_account_id()
     conn = get_conn()
-    total = conn.execute("SELECT COALESCE(SUM(posts_sent), 0) FROM analytics").fetchone()[0]
-    groups = conn.execute("SELECT COALESCE(SUM(groups_reached), 0) FROM analytics").fetchone()[0]
-    campaigns = conn.execute(
-        "SELECT COUNT(DISTINCT campaign_id) FROM campaign_posts WHERE status = 'sent'"
+    total = conn.execute(
+        "SELECT COALESCE(SUM(posts_sent), 0) FROM analytics WHERE COALESCE(account_id, 1) = ?",
+        (aid,),
     ).fetchone()[0]
-    rows = conn.execute("SELECT * FROM analytics ORDER BY date DESC LIMIT 7").fetchall()
+    groups = conn.execute(
+        "SELECT COALESCE(SUM(groups_reached), 0) FROM analytics WHERE COALESCE(account_id, 1) = ?",
+        (aid,),
+    ).fetchone()[0]
+    campaigns = conn.execute(
+        "SELECT COUNT(DISTINCT campaign_id) FROM campaign_posts "
+        "WHERE status = 'sent' AND COALESCE(account_id, 1) = ?",
+        (aid,),
+    ).fetchone()[0]
+    rows = conn.execute(
+        "SELECT * FROM analytics WHERE COALESCE(account_id, 1) = ? "
+        "ORDER BY date DESC LIMIT 7",
+        (aid,),
+    ).fetchall()
     conn.close()
     return {
         "total_posts": total,

@@ -43,7 +43,8 @@ def check(condition, message: str) -> None:
 def make_group(name: str, n: int = 5) -> int:
     conn = db_logic.get_conn()
     cur = conn.execute(
-        "INSERT INTO groups (name, n, is_active, isPostedProductToday) VALUES (?, ?, 1, 0)",
+        "INSERT INTO targets (name, n, is_active, isPostedProductToday, platform, kind) "
+        "VALUES (?, ?, 1, 0, 'whatsapp', 'group')",
         (name, max(1, n)),
     )
     conn.commit()

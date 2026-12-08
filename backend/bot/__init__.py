@@ -3,6 +3,8 @@ from .poster import post_product, post_text, post_image, resolve_media_path
 from .campaign_runner import (
     get_bot,
     stop_bot,
+    stop_all_bots,
+    concurrent_run_warning,
     run_campaign,
     cancel_campaign,
     try_claim_campaign,
@@ -35,6 +37,8 @@ __all__ = [
     "resolve_media_path",
     "get_bot",
     "stop_bot",
+    "stop_all_bots",
+    "concurrent_run_warning",
     "run_campaign",
     "cancel_campaign",
     "try_claim_campaign",

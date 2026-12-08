@@ -59,7 +59,8 @@ def expect_http(status: int, fn, message: str) -> None:
 def make_group(name: str, active: bool = True, n: int = 1) -> int:
     conn = db_logic.get_conn()
     cur = conn.execute(
-        "INSERT INTO groups (name, n, is_active, isPostedProductToday) VALUES (?, ?, ?, 0)",
+        "INSERT INTO targets (name, n, is_active, isPostedProductToday, platform, kind) "
+        "VALUES (?, ?, ?, 0, 'whatsapp', 'group')",
         (name, max(1, n), 1 if active else 0),
     )
     conn.commit()
@@ -161,10 +162,10 @@ def main_test() -> None:
     check(next_pick == [t1, t2], f"new cycle did not restart: {next_pick}")
 
     # Inactive groups are excluded at run time.
-    db_logic.execute("UPDATE groups SET is_active = 0 WHERE id = ?", (t2,))
+    db_logic.execute("UPDATE targets SET is_active = 0 WHERE id = ? AND platform = 'whatsapp' AND kind = 'group'", (t2,))
     inactive_pick = [g["id"] for g in pick_group_batch(campaign_row)]
     check(t2 not in inactive_pick, "inactive group was targeted")
-    db_logic.execute("UPDATE groups SET is_active = 1 WHERE id = ?", (t2,))
+    db_logic.execute("UPDATE targets SET is_active = 1 WHERE id = ? AND platform = 'whatsapp' AND kind = 'group'", (t2,))
 
     # Editing a batch changes the campaign's next eligible pool (live link).
     t6 = make_group("target-6")
@@ -235,7 +236,7 @@ def main_test() -> None:
             break
     check(seen == [p1, p2, p3, p4, p5], f"paced cycle repeated/skipped groups: {seen}")
     check(_meta_get(f"campaign:{paced_cid}:group_cursor") == 0, "paced cycle did not reset its cursor")
-    db_logic.execute("UPDATE groups SET isPostedProductToday = 0")
+    db_logic.execute("UPDATE targets SET isPostedProductToday = 0 WHERE platform = 'whatsapp' AND kind = 'group'")
     main.delete_campaign(paced_cid)
 
     # ── deletion rules ──────────────────────────────────────────────────

@@ -1,8 +1,10 @@
-"""Single-row WhatsApp connection state plus live-run event mirroring.
+"""Per-account connection state plus live-run event mirroring.
 
 ``login_manager`` calls :func:`update_connection_state` at each meaningful
-transition. The function deduplicates repeated polls and, when a run is active,
-mirrors the state into ``campaign_run_events`` (and therefore the Live page).
+transition. State is keyed by account, so two WhatsApp identities (or a
+WhatsApp + Instagram demo account) never overwrite each other. When a run is
+active, transitions are mirrored into ``campaign_run_events`` (and therefore
+the Live page) for the same account only.
 """
 
 from __future__ import annotations
@@ -17,12 +19,29 @@ PAUSED_BY_CONNECTION = ("launching", "loading", "disconnected", "waiting_login",
 EVER_CONNECTED_KEY = "whatsapp_ever_connected"
 
 
-def get_connection_state() -> Dict[str, Any]:
+def _active_account_id(account_id: Optional[int] = None) -> int:
+    if account_id is not None:
+        return int(account_id)
+    try:
+        import scope
+
+        return scope.current_scope().account_id
+    except Exception:
+        return 1
+
+
+def get_connection_state(account_id: Optional[int] = None) -> Dict[str, Any]:
+    aid = _active_account_id(account_id)
     conn = get_conn()
-    row = conn.execute("SELECT * FROM bot_state WHERE id = 1").fetchone()
-    conn.close()
+    try:
+        row = conn.execute(
+            "SELECT * FROM account_connection_state WHERE account_id = ?", (aid,)
+        ).fetchone()
+    finally:
+        conn.close()
     if not row:
         return {
+            "account_id": aid,
             "state": "unknown",
             "message": None,
             "attempt": 0,
@@ -44,11 +63,15 @@ def update_connection_state(
     max_attempts: Optional[int] = None,
     qr_visible: bool = False,
     next_retry_at: Optional[str] = None,
+    account_id: Optional[int] = None,
 ) -> None:
-    """Persist a connection transition, skipping no-op repeats."""
+    """Persist a connection transition for one account, skipping no-ops."""
+    aid = _active_account_id(account_id)
     state = state or "unknown"
     conn = get_conn()
-    previous = conn.execute("SELECT * FROM bot_state WHERE id = 1").fetchone()
+    previous = conn.execute(
+        "SELECT * FROM account_connection_state WHERE account_id = ?", (aid,)
+    ).fetchone()
     changed = True
     if previous:
         changed = (
@@ -62,31 +85,35 @@ def update_connection_state(
         return
 
     conn.execute(
-        "INSERT INTO bot_state (id, state, message, attempt, max_attempts, qr_visible, "
-        "next_retry_at, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?, datetime('now')) "
-        "ON CONFLICT(id) DO UPDATE SET state = excluded.state, message = excluded.message, "
+        "INSERT INTO account_connection_state "
+        "(account_id, state, message, attempt, max_attempts, qr_visible, next_retry_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now')) "
+        "ON CONFLICT(account_id) DO UPDATE SET state = excluded.state, message = excluded.message, "
         "attempt = excluded.attempt, max_attempts = excluded.max_attempts, "
         "qr_visible = excluded.qr_visible, next_retry_at = excluded.next_retry_at, "
         "updated_at = excluded.updated_at",
-        (state, message, int(attempt or 0), max_attempts, 1 if qr_visible else 0, next_retry_at),
+        (aid, state, message, int(attempt or 0), max_attempts, 1 if qr_visible else 0, next_retry_at),
     )
 
     run = conn.execute(
         "SELECT id, campaign_id, status FROM campaign_runs "
-        "WHERE status IN ('starting', 'running', 'paused', 'waiting_login', 'waiting_qr', 'reconnecting') "
-        "ORDER BY id DESC LIMIT 1"
+        "WHERE COALESCE(account_id, 1) = ? "
+        "AND status IN ('starting', 'running', 'paused', 'waiting_login', 'waiting_qr', 'reconnecting') "
+        "ORDER BY id DESC LIMIT 1",
+        (aid,),
     ).fetchone()
     if run:
         run_id = int(run["id"])
         conn.execute(
             "INSERT INTO campaign_run_events "
-            "(run_id, campaign_id, level, event_type, message) "
-            "VALUES (?, ?, ?, 'connection_state', ?)",
+            "(run_id, campaign_id, account_id, level, event_type, message) "
+            "VALUES (?, ?, ?, ?, 'connection_state', ?)",
             (
                 run_id,
                 int(run["campaign_id"]),
+                aid,
                 "error" if state == "error" else ("warning" if state in PAUSED_BY_CONNECTION else "info"),
-                f"WhatsApp connection: {state}" + (f" ({message})" if message else ""),
+                f"Connection: {state}" + (f" ({message})" if message else ""),
             ),
         )
         if state == "connected":
@@ -111,7 +138,9 @@ def update_connection_state(
     conn.close()
     if state == "connected":
         try:
-            app_settings.set_meta_int(EVER_CONNECTED_KEY, 1)
+            import scope as _scope
+
+            app_settings.set_meta_int(_scope.account_meta_key(EVER_CONNECTED_KEY, aid), 1)
         except Exception:
             # Pairing status is a UI hint; never break state updates over it.
             pass

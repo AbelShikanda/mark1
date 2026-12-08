@@ -65,7 +65,10 @@ def seed_config() -> dict:
     product_id = insert(
         "INSERT INTO products (name, category, status) VALUES ('Product', 'cat', 'isNotPosted')"
     )
-    group_id = insert("INSERT INTO groups (name, category, location) VALUES ('Group', 'cat', 'loc')")
+    group_id = insert(
+        "INSERT INTO targets (name, category, location, platform, kind) "
+        "VALUES ('Group', 'cat', 'loc', 'whatsapp', 'group')"
+    )
     client_id = insert(
         "INSERT INTO clients (name, number, category, location) VALUES ('Client', '+1234567', 'cat', 'loc')"
     )
@@ -142,10 +145,14 @@ def reset_runtime() -> None:
         "campaign_runs",
         "logs",
         "campaign_posts",
+        "campaign_targets",
+        "campaign_target_collections",
         "schedules",
         "campaigns",
         "clients",
-        "groups",
+        "target_collection_members",
+        "target_collections",
+        "targets",
         "products",
         "analytics",
     ):

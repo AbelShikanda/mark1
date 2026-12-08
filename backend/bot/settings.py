@@ -124,6 +124,17 @@ SETTINGS: List[Dict[str, Any]] = [
         "unit": "seconds",
     },
     {
+        "key": "concurrent_wa_warning_threshold",
+        "label": "Concurrent run warning threshold",
+        "description": "Warn (never block) when an account has this many active runs. Accounts and workspaces are never capped, and campaigns on different accounts always run concurrently.",
+        "type": "int",
+        "default": 5,
+        "min": 1,
+        "max": 100,
+        "category": "Campaigns",
+        "unit": "runs",
+    },
+    {
         "key": "retention_interval_hours",
         "label": "Retention cleanup interval",
         "description": "Minimum hours between automatic retention sweeps. The sweep itself runs on startup and after each interval elapses.",

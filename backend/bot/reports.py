@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from db_logic import get_conn, log
+import scope as app_scope
 from bot import settings as app_settings
 from bot.classifier import top_keywords, parse_topics
 
@@ -127,9 +128,13 @@ def pdf_of(report: Dict[str, Any]) -> bytes:
 
 
 def aggregate(from_ts: str, to_ts: str, campaign_id: Optional[int] = None) -> Dict[str, Any]:
+    aid = app_scope.current_scope().account_id
     conn = get_conn()
-    post_where = "WHERE cp.status = 'sent' AND cp.posted_at >= ? AND cp.posted_at < ?"
-    params: List[Any] = [from_ts, to_ts]
+    post_where = (
+        "WHERE cp.status = 'sent' AND cp.posted_at >= ? AND cp.posted_at < ? "
+        "AND COALESCE(cp.account_id, 1) = ?"
+    )
+    params: List[Any] = [from_ts, to_ts, aid]
     if campaign_id is not None:
         post_where += " AND cp.campaign_id = ?"
         params.append(int(campaign_id))
@@ -143,15 +148,17 @@ def aggregate(from_ts: str, to_ts: str, campaign_id: Optional[int] = None) -> Di
         + post_where,
         tuple(params),
     )
-    msg_params: List[Any] = [from_ts, to_ts]
+    msg_params: List[Any] = [from_ts, to_ts, aid]
     if campaign_id is not None:
         msg_where = (
-            "WHERE m.captured_at >= ? AND m.captured_at < ? "
+            "WHERE m.captured_at >= ? AND m.captured_at < ? AND COALESCE(m.account_id, 1) = ? "
             "AND (m.campaign_post_id IN (SELECT id FROM campaign_posts WHERE campaign_id = ?))"
         )
         msg_params.append(int(campaign_id))
     else:
-        msg_where = "WHERE m.captured_at >= ? AND m.captured_at < ?"
+        msg_where = (
+            "WHERE m.captured_at >= ? AND m.captured_at < ? AND COALESCE(m.account_id, 1) = ?"
+        )
     messages = _rows(
         conn,
         "SELECT m.id, m.group_id, m.campaign_post_id, m.sender, m.text, m.captured_at, "
@@ -159,8 +166,22 @@ def aggregate(from_ts: str, to_ts: str, campaign_id: Optional[int] = None) -> Di
         "FROM group_messages m " + msg_where,
         tuple(msg_params),
     )
-    groups = {row["id"]: row for row in _rows(conn, "SELECT id, name FROM groups")}
-    products = {row["id"]: row for row in _rows(conn, "SELECT id, name FROM products")}
+    groups = {
+        row["id"]: row
+        for row in _rows(
+            conn,
+            "SELECT id, name FROM groups WHERE COALESCE(account_id, 1) = ?",
+            (aid,),
+        )
+    }
+    products = {
+        row["id"]: row
+        for row in _rows(
+            conn,
+            "SELECT id, name FROM products WHERE COALESCE(account_id, 1) = ?",
+            (aid,),
+        )
+    }
     conn.close()
 
     post_counts: Dict[str, Any] = {}
@@ -308,9 +329,13 @@ def build_summary_md(aggregate_body: Dict[str, Any]) -> str:
 def create_report(title: str, days: int = 7, trigger: str = "manual", campaign_id: Optional[int] = None) -> Dict[str, Any]:
     to_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     from_ts = _cutoff_days(days)
+    active = app_scope.current_scope()
     if campaign_id is not None:
         conn = get_conn()
-        row = conn.execute("SELECT name FROM campaigns WHERE id = ?", (int(campaign_id),)).fetchone()
+        row = conn.execute(
+            "SELECT name FROM campaigns WHERE id = ? AND COALESCE(account_id, 1) = ?",
+            (int(campaign_id), active.account_id),
+        ).fetchone()
         conn.close()
         campaign_name = row["name"] if row else f"campaign {campaign_id}"
         title = title or f"{campaign_name} — last {days} days"
@@ -318,9 +343,12 @@ def create_report(title: str, days: int = 7, trigger: str = "manual", campaign_i
     summary_md = build_summary_md(body)
     conn = get_conn()
     cur = conn.execute(
-        "INSERT INTO market_reports (title, period_start, period_end, body_json, summary_md, trigger) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (title or f"Market report {to_ts[:10]}", from_ts, to_ts, json.dumps(body), summary_md, trigger),
+        "INSERT INTO market_reports (title, period_start, period_end, body_json, summary_md, "
+        "trigger, account_id, workspace_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            title or f"Market report {to_ts[:10]}", from_ts, to_ts, json.dumps(body),
+            summary_md, trigger, active.account_id, active.workspace_id,
+        ),
     )
     report_id = int(cur.lastrowid)
     conn.commit()
@@ -332,8 +360,9 @@ def list_reports(limit: int = 50) -> List[Dict[str, Any]]:
     conn = get_conn()
     rows = _rows(
         conn,
-        "SELECT id, title, period_start, period_end, generated_at, trigger FROM market_reports ORDER BY id DESC LIMIT ?",
-        (max(1, int(limit)),),
+        "SELECT id, title, period_start, period_end, generated_at, trigger FROM market_reports "
+        "WHERE COALESCE(account_id, 1) = ? ORDER BY id DESC LIMIT ?",
+        (app_scope.current_scope().account_id, max(1, int(limit))),
     )
     conn.close()
     return rows
@@ -343,8 +372,8 @@ def get_report(report_id: int) -> Optional[Dict[str, Any]]:
     conn = get_conn()
     row = conn.execute(
         "SELECT id, title, period_start, period_end, generated_at, body_json, summary_md, trigger "
-        "FROM market_reports WHERE id = ?",
-        (int(report_id),),
+        "FROM market_reports WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (int(report_id), app_scope.current_scope().account_id),
     ).fetchone()
     conn.close()
     if not row:
@@ -360,7 +389,10 @@ def get_report(report_id: int) -> Optional[Dict[str, Any]]:
 
 def delete_report(report_id: int) -> bool:
     conn = get_conn()
-    deleted = conn.execute("DELETE FROM market_reports WHERE id = ?", (int(report_id),)).rowcount
+    deleted = conn.execute(
+        "DELETE FROM market_reports WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (int(report_id), app_scope.current_scope().account_id),
+    ).rowcount
     conn.commit()
     conn.close()
     return bool(deleted)
@@ -369,8 +401,9 @@ def delete_report(report_id: int) -> bool:
 def maybe_generate_weekly() -> Optional[Dict[str, Any]]:
     if not app_settings.get_bool("market_report_auto_weekly", False):
         return None
+    weekly_key = app_scope.account_meta_key("market_last_weekly")
     conn = get_conn()
-    row = conn.execute("SELECT value FROM app_meta WHERE key = 'market_last_weekly'").fetchone()
+    row = conn.execute("SELECT value FROM app_meta WHERE key = ?", (weekly_key,)).fetchone()
     current_week = _iso_week()
     if row and row["value"] == current_week:
         conn.close()
@@ -380,15 +413,17 @@ def maybe_generate_weekly() -> Optional[Dict[str, Any]]:
     # Only generate when there is something to report.
     conn = get_conn()
     count_row = conn.execute(
-        "SELECT COUNT(*) AS c FROM group_messages WHERE captured_at >= ?", (_cutoff_days(7),)
+        "SELECT COUNT(*) AS c FROM group_messages WHERE captured_at >= ? "
+        "AND COALESCE(account_id, 1) = ?",
+        (_cutoff_days(7), app_scope.current_scope().account_id),
     ).fetchone()
     conn.close()
     if not count_row or count_row["c"] == 0:
         conn = get_conn()
         conn.execute(
-            "INSERT INTO app_meta (key, value) VALUES ('market_last_weekly', ?) "
+            "INSERT INTO app_meta (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (current_week,),
+            (weekly_key, current_week),
         )
         conn.commit()
         conn.close()
@@ -397,9 +432,9 @@ def maybe_generate_weekly() -> Optional[Dict[str, Any]]:
     report = create_report(f"Weekly market report {current_week}", days=7, trigger="weekly")
     conn = get_conn()
     conn.execute(
-        "INSERT INTO app_meta (key, value) VALUES ('market_last_weekly', ?) "
+        "INSERT INTO app_meta (key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (current_week,),
+        (weekly_key, current_week),
     )
     conn.commit()
     conn.close()

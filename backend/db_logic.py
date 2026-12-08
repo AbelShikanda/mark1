@@ -2,7 +2,7 @@ import sqlite3
 import re
 from datetime import date
 from typing import List
-from config import DB_PATH
+from config import DB_PATH, SESSION_DIR
 
 def get_conn() -> sqlite3.Connection:
     # WAL + a generous busy timeout lets the scheduler, API requests and the
@@ -18,30 +18,253 @@ def get_conn() -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
+def _object_type(conn, name: str) -> str | None:
+    row = conn.execute(
+        "SELECT type FROM sqlite_master WHERE name = ? AND type IN ('table', 'view')",
+        (name,),
+    ).fetchone()
+    return row["type"] if row else None
+
+
 def _add_column_if_missing(conn, table: str, column: str, ddl: str) -> None:
+    # Compatibility views (``groups``, ``group_batches``, …) expose the legacy
+    # column names but cannot be altered. Only real tables need migrations.
+    if _object_type(conn, table) != "table":
+        return
     cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
     if column not in cols:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+_LEGACY_TARGET_TABLES = (
+    "groups",
+    "platform_targets",
+    "group_batches",
+    "group_batch_members",
+    "campaign_group_batches",
+)
+
+
+def _backfill_scope(conn, tables, workspace_id: int, account_id: int) -> None:
+    """Backfill NULL scope columns, but only on real tables (never views)."""
+    for table in tables:
+        if _object_type(conn, table) != "table":
+            continue
+        conn.execute(
+            f"UPDATE {table} SET workspace_id = ?, account_id = ? "
+            "WHERE workspace_id IS NULL OR account_id IS NULL",
+            (workspace_id, account_id),
+        )
+
+
+def _create_target_views(conn) -> None:
+    """Expose the old table names as read-only compatibility views.
+
+    All writes now go through the canonical tables. The views keep the old
+    endpoints, reports, and tests that read ``groups``/``group_batches``
+    working while there is exactly one physical destination store.
+    """
+    if _object_type(conn, "groups") is None:
+        conn.execute(
+            """
+            CREATE VIEW groups AS
+            SELECT id, name, category, location, n, isPostedProductToday, link,
+                   is_my_group, is_core, failures, is_active, total_misses,
+                   is_silenced, silenced_at, silence_reason, last_missed_at,
+                   last_success_at, workspace_id, account_id, updated_at
+            FROM targets
+            WHERE platform = 'whatsapp' AND kind = 'group'
+            """
+        )
+    if _object_type(conn, "platform_targets") is None:
+        conn.execute(
+            """
+            CREATE VIEW platform_targets AS
+            SELECT id, workspace_id, account_id, platform, name, external_id,
+                   kind, is_active, created_at, updated_at
+            FROM targets
+            WHERE NOT (platform = 'whatsapp' AND kind = 'group')
+            """
+        )
+    if _object_type(conn, "group_batches") is None:
+        conn.execute(
+            """
+            CREATE VIEW group_batches AS
+            SELECT id, name, description, created_at, updated_at,
+                   workspace_id, account_id
+            FROM target_collections
+            WHERE platform = 'whatsapp' AND kind = 'group'
+            """
+        )
+    if _object_type(conn, "group_batch_members") is None:
+        conn.execute(
+            """
+            CREATE VIEW group_batch_members AS
+            SELECT collection_id AS batch_id, target_id AS group_id
+            FROM target_collection_members
+            """
+        )
+    if _object_type(conn, "campaign_group_batches") is None:
+        conn.execute(
+            """
+            CREATE VIEW campaign_group_batches AS
+            SELECT campaign_id, collection_id AS batch_id
+            FROM campaign_target_collections
+            """
+        )
+
+
+def _migrate_legacy_targets(conn, workspace_id: int, account_id: int) -> None:
+    """One-time copy of groups/platform targets/batches into canonical tables."""
+    if not any(_object_type(conn, table) == "table" for table in _LEGACY_TARGET_TABLES):
+        _create_target_views(conn)
+        return
+
+    if _object_type(conn, "groups") == "table":
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO targets (
+                id, workspace_id, account_id, platform, kind, name, category,
+                location, n, isPostedProductToday, link, is_my_group, is_core,
+                failures, is_active, total_misses, is_silenced, silenced_at,
+                silence_reason, last_missed_at, last_success_at, created_at,
+                updated_at
+            )
+            SELECT id, COALESCE(workspace_id, ?), COALESCE(account_id, ?),
+                   'whatsapp', 'group', name, category, location,
+                   COALESCE(n, 1), COALESCE(isPostedProductToday, 0), link,
+                   COALESCE(is_my_group, 0), COALESCE(is_core, 0),
+                   COALESCE(failures, 0), COALESCE(is_active, 1),
+                   COALESCE(total_misses, 0), COALESCE(is_silenced, 0),
+                   silenced_at, silence_reason, last_missed_at, last_success_at,
+                   datetime('now'), NULL
+            FROM groups
+            """,
+            (workspace_id, account_id),
+        )
+
+    if _object_type(conn, "platform_targets") == "table":
+        rows = conn.execute("SELECT * FROM platform_targets").fetchall()
+        for row in rows:
+            platform = row["platform"] or "whatsapp"
+            kind = row["kind"] or ("group" if platform == "whatsapp" else "page")
+            duplicate = conn.execute(
+                "SELECT id FROM targets WHERE COALESCE(account_id, ?) = ? "
+                "AND platform = ? AND kind = ? AND lower(trim(name)) = lower(trim(?))",
+                (account_id, int(row["account_id"] or account_id), platform, kind, row["name"]),
+            ).fetchone()
+            if duplicate:
+                continue
+            conn.execute(
+                "INSERT INTO targets (workspace_id, account_id, platform, kind, name, "
+                "external_id, is_active, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')), ?)",
+                (
+                    int(row["workspace_id"] or workspace_id),
+                    int(row["account_id"] or account_id),
+                    platform,
+                    kind,
+                    row["name"],
+                    row["external_id"],
+                    1 if row["is_active"] is None else int(bool(row["is_active"])),
+                    row["created_at"],
+                    row["updated_at"],
+                ),
+            )
+
+    if _object_type(conn, "group_batches") == "table":
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO target_collections (
+                id, workspace_id, account_id, platform, kind, name, description,
+                created_at, updated_at
+            )
+            SELECT id, COALESCE(workspace_id, ?), COALESCE(account_id, ?),
+                   'whatsapp', 'group', name, description, created_at, updated_at
+            FROM group_batches
+            """,
+            (workspace_id, account_id),
+        )
+
+    if _object_type(conn, "group_batch_members") == "table":
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO target_collection_members (collection_id, target_id)
+            SELECT m.batch_id, m.group_id FROM group_batch_members m
+            WHERE EXISTS (SELECT 1 FROM target_collections c WHERE c.id = m.batch_id)
+              AND EXISTS (SELECT 1 FROM targets t WHERE t.id = m.group_id)
+            """
+        )
+
+    if _object_type(conn, "campaign_group_batches") == "table":
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO campaign_target_collections (campaign_id, collection_id)
+            SELECT cgb.campaign_id, cgb.batch_id FROM campaign_group_batches cgb
+            WHERE EXISTS (SELECT 1 FROM campaigns c WHERE c.id = cgb.campaign_id)
+              AND EXISTS (SELECT 1 FROM target_collections tc WHERE tc.id = cgb.batch_id)
+            """
+        )
+
+    # Every single-target campaign becomes a canonical campaign_targets row.
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO campaign_targets (campaign_id, target_id)
+        SELECT c.id, c.group_id FROM campaigns c
+        WHERE c.group_id IS NOT NULL
+          AND EXISTS (SELECT 1 FROM targets t WHERE t.id = c.group_id)
+        """
+    )
+
+    # The old tables stay on disk as *_legacy. Nothing reads them after the
+    # views below exist, so they are effectively an automatic backup.
+    for legacy, backup in (
+        ("groups", "groups_legacy"),
+        ("platform_targets", "platform_targets_legacy"),
+        ("group_batches", "group_batches_legacy"),
+        ("group_batch_members", "group_batch_members_legacy"),
+        ("campaign_group_batches", "campaign_group_batches_legacy"),
+    ):
+        if _object_type(conn, legacy) == "table":
+            conn.execute(f"ALTER TABLE {legacy} RENAME TO {backup}")
+
+    _create_target_views(conn)
+
 
 def init_db() -> None:
     conn = get_conn()
     cur = conn.cursor()
     cur.executescript("""
-    CREATE TABLE IF NOT EXISTS products (
+    CREATE TABLE IF NOT EXISTS workspaces (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
-        description TEXT,
-        media_url TEXT,
-        link TEXT,
-        category TEXT,
-        status TEXT DEFAULT 'isNotPosted',
-        posted_at TEXT,
-        last_posted_at TEXT,
+        slug TEXT UNIQUE,
+        created_at TEXT DEFAULT (datetime('now')),
         updated_at TEXT
     );
-    CREATE TABLE IF NOT EXISTS groups (
+    CREATE TABLE IF NOT EXISTS accounts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id INTEGER NOT NULL,
+        platform TEXT NOT NULL,
+        label TEXT NOT NULL,
+        auth_mode TEXT NOT NULL DEFAULT 'mock',
+        credentials_ref TEXT,
+        session_dir TEXT,
+        is_demo INTEGER DEFAULT 1,
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT,
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
+    );
+    -- Canonical publishing destinations. WhatsApp groups keep their historical
+    -- ids so campaign_posts / campaign_run_targets / campaign_run_events keep
+    -- pointing at the same rows after the legacy tables become views.
+    CREATE TABLE IF NOT EXISTS targets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id INTEGER,
+        account_id INTEGER,
+        platform TEXT NOT NULL DEFAULT 'whatsapp',
+        kind TEXT NOT NULL DEFAULT 'group',
         name TEXT NOT NULL,
+        external_id TEXT,
         category TEXT,
         location TEXT,
         n INTEGER DEFAULT 1,
@@ -56,7 +279,70 @@ def init_db() -> None:
         silenced_at TEXT,
         silence_reason TEXT,
         last_missed_at TEXT,
-        last_success_at TEXT
+        last_success_at TEXT,
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS target_collections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id INTEGER,
+        account_id INTEGER,
+        platform TEXT NOT NULL DEFAULT 'whatsapp',
+        kind TEXT NOT NULL DEFAULT 'group',
+        name TEXT NOT NULL,
+        description TEXT,
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS target_collection_members (
+        collection_id INTEGER NOT NULL,
+        target_id INTEGER NOT NULL,
+        PRIMARY KEY (collection_id, target_id),
+        FOREIGN KEY (collection_id) REFERENCES target_collections(id)
+    );
+    CREATE TABLE IF NOT EXISTS campaign_targets (
+        campaign_id INTEGER NOT NULL,
+        target_id INTEGER NOT NULL,
+        PRIMARY KEY (campaign_id, target_id),
+        FOREIGN KEY (campaign_id) REFERENCES campaigns(id)
+    );
+    CREATE TABLE IF NOT EXISTS campaign_target_collections (
+        campaign_id INTEGER NOT NULL,
+        collection_id INTEGER NOT NULL,
+        PRIMARY KEY (campaign_id, collection_id),
+        FOREIGN KEY (campaign_id) REFERENCES campaigns(id),
+        FOREIGN KEY (collection_id) REFERENCES target_collections(id)
+    );
+    CREATE TABLE IF NOT EXISTS workspace_templates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS account_connection_state (
+        account_id INTEGER PRIMARY KEY,
+        state TEXT DEFAULT 'unknown',
+        message TEXT,
+        attempt INTEGER DEFAULT 0,
+        max_attempts INTEGER,
+        qr_visible INTEGER DEFAULT 0,
+        next_retry_at TEXT,
+        updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS products (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        description TEXT,
+        media_url TEXT,
+        link TEXT,
+        category TEXT,
+        status TEXT DEFAULT 'isNotPosted',
+        posted_at TEXT,
+        last_posted_at TEXT,
+        updated_at TEXT
     );
     CREATE TABLE IF NOT EXISTS clients (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,26 +380,6 @@ def init_db() -> None:
         client_id INTEGER NOT NULL,
         PRIMARY KEY (campaign_id, client_id),
         FOREIGN KEY (campaign_id) REFERENCES campaigns(id)
-    );
-    CREATE TABLE IF NOT EXISTS group_batches (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        description TEXT,
-        created_at TEXT DEFAULT (datetime('now')),
-        updated_at TEXT
-    );
-    CREATE TABLE IF NOT EXISTS group_batch_members (
-        batch_id INTEGER NOT NULL,
-        group_id INTEGER NOT NULL,
-        PRIMARY KEY (batch_id, group_id),
-        FOREIGN KEY (batch_id) REFERENCES group_batches(id)
-    );
-    CREATE TABLE IF NOT EXISTS campaign_group_batches (
-        campaign_id INTEGER NOT NULL,
-        batch_id INTEGER NOT NULL,
-        PRIMARY KEY (campaign_id, batch_id),
-        FOREIGN KEY (campaign_id) REFERENCES campaigns(id),
-        FOREIGN KEY (batch_id) REFERENCES group_batches(id)
     );
     CREATE TABLE IF NOT EXISTS client_batches (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -335,6 +601,85 @@ def init_db() -> None:
     _add_column_if_missing(conn, "campaigns", "capture_replies", "INTEGER DEFAULT 0")
     _add_column_if_missing(conn, "campaigns", "capture_dwell_seconds", "INTEGER DEFAULT 30")
     _add_column_if_missing(conn, "campaign_posts", "product_id", "INTEGER")
+    # ── Multi-workspace / multi-account scope columns ────────────────────
+    _add_column_if_missing(conn, "products", "platform", "TEXT DEFAULT 'whatsapp'")
+    for _table in (
+        "products", "groups", "platform_targets", "clients", "campaigns",
+        "campaign_posts", "group_batches", "targets", "target_collections",
+        "client_batches", "schedules", "analytics", "campaign_runs",
+        "campaign_run_targets", "campaign_run_events", "group_messages",
+        "group_link_vault", "market_reports", "logs",
+    ):
+        _add_column_if_missing(conn, _table, "workspace_id", "INTEGER")
+        _add_column_if_missing(conn, _table, "account_id", "INTEGER")
+    _add_column_if_missing(conn, "accounts", "session_dir", "TEXT")
+    _add_column_if_missing(conn, "accounts", "is_demo", "INTEGER DEFAULT 1")
+    _add_column_if_missing(conn, "accounts", "credentials_ref", "TEXT")
+    _add_column_if_missing(conn, "accounts", "updated_at", "TEXT")
+    _add_column_if_missing(conn, "workspaces", "updated_at", "TEXT")
+
+    # First-run defaults: one workspace and one WhatsApp account that keeps
+    # using the historical whatsapp_session profile.
+    default_ws = conn.execute("SELECT id FROM workspaces ORDER BY id LIMIT 1").fetchone()
+    if not default_ws:
+        cur = conn.execute("INSERT INTO workspaces (name, slug) VALUES ('Default workspace', 'default')")
+        default_ws_id = int(cur.lastrowid)
+    else:
+        default_ws_id = int(default_ws["id"])
+    default_acct = conn.execute("SELECT id FROM accounts ORDER BY id LIMIT 1").fetchone()
+    if not default_acct:
+        cur = conn.execute(
+            "INSERT INTO accounts (workspace_id, platform, label, auth_mode, session_dir, is_demo) "
+            "VALUES (?, 'whatsapp', 'Primary WhatsApp', 'qr', ?, 0)",
+            (default_ws_id, str(SESSION_DIR)),
+        )
+        default_acct_id = int(cur.lastrowid)
+    else:
+        default_acct_id = int(default_acct["id"])
+
+    # Backfill every owned row into the default scope. NULL scope is also
+    # treated as the default at read time, so half-migrated data stays visible.
+    _legacy_scoped = (
+        "products", "groups", "platform_targets", "clients", "campaigns",
+        "campaign_posts", "group_batches", "client_batches", "schedules",
+        "analytics", "campaign_runs", "campaign_run_targets",
+        "campaign_run_events", "group_messages", "group_link_vault",
+        "market_reports", "logs",
+    )
+    _backfill_scope(conn, _legacy_scoped, default_ws_id, default_acct_id)
+    # Copy the legacy destination tables into the single canonical store. If
+    # this database has already been migrated, this only makes sure the
+    # compatibility views exist.
+    _migrate_legacy_targets(conn, default_ws_id, default_acct_id)
+    _backfill_scope(
+        conn,
+        ("targets", "target_collections"),
+        default_ws_id,
+        default_acct_id,
+    )
+    # Preserve any legacy single-row connection state under the default
+    # account, then make sure every account has a state row.
+    conn.execute(
+        "INSERT OR IGNORE INTO account_connection_state "
+        "(account_id, state, message, attempt, max_attempts, qr_visible, next_retry_at, updated_at) "
+        "SELECT ?, state, message, attempt, max_attempts, qr_visible, next_retry_at, updated_at "
+        "FROM bot_state WHERE id = 1",
+        (default_acct_id,),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO account_connection_state (account_id, state) "
+        "SELECT id, 'unknown' FROM accounts"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_products_scope ON products(account_id, workspace_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_targets_scope ON targets(account_id, workspace_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_targets_platform_kind ON targets(platform, kind)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_target_collections_scope ON target_collections(account_id, workspace_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_collection_members_target ON target_collection_members(target_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_campaign_targets_target ON campaign_targets(target_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_campaign_collections_collection ON campaign_target_collections(collection_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_clients_scope ON clients(account_id, workspace_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_campaigns_scope ON campaigns(account_id, workspace_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_scope ON campaign_runs(account_id, workspace_id)")
     # Normalise legacy datetime-local values ("2026-12-01T09:00") so schedule
     # comparisons against "%Y-%m-%d %H:%M" work consistently.
     conn.execute("UPDATE schedules SET start_time = REPLACE(start_time, 'T', ' '), end_time = REPLACE(end_time, 'T', ' ')")
@@ -376,17 +721,34 @@ def init_db() -> None:
 
 def log(level: str, message: str, source: str = "bot") -> None:
     conn = get_conn()
+    account_id = workspace_id = None
+    try:
+        import scope as _scope
+
+        active = _scope.current_scope()
+        account_id = active.account_id
+        workspace_id = active.workspace_id
+    except Exception:
+        # Logging must never fail because scope resolution is unavailable.
+        pass
     conn.execute(
-        "INSERT INTO logs (level, message, source) VALUES (?, ?, ?)",
-        (level, message, source),
+        "INSERT INTO logs (level, message, source, account_id, workspace_id) VALUES (?, ?, ?, ?, ?)",
+        (level, message, source, account_id, workspace_id),
     )
     conn.commit()
     conn.close()
 
 def logs(limit: int = 50) -> List[dict]:
     conn = get_conn()
+    try:
+        import scope as _scope
+
+        aid = _scope.current_scope().account_id
+    except Exception:
+        aid = 1
     rows = conn.execute(
-        "SELECT * FROM logs ORDER BY id DESC LIMIT ?", (limit,)
+        "SELECT * FROM logs WHERE COALESCE(account_id, 1) = ? ORDER BY id DESC LIMIT ?",
+        (aid, limit),
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]

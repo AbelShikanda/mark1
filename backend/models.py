@@ -51,6 +51,7 @@ class ProductBase(BaseModel):
     media_url: Optional[str] = None
     link: Optional[str] = None
     category: Optional[str] = None
+    platform: Optional[str] = None  # posting platform, separate from topic category
     status: str = "isNotPosted"
 
 
@@ -123,6 +124,79 @@ class GroupInput(GroupBase):
     @classmethod
     def _link(cls, value):
         return _clean_url(value, "group link")
+
+
+class TargetBase(BaseModel):
+    platform: str = "whatsapp"
+    kind: str = "group"
+    name: str
+    external_id: Optional[str] = None
+    category: Optional[str] = None
+    location: Optional[str] = None
+    n: int = 1
+    link: Optional[str] = None
+    is_my_group: bool = False
+    is_core: bool = False
+    is_active: bool = True
+
+
+class Target(TargetBase):
+    id: Optional[int] = None
+    isPostedProductToday: int = 0
+    failures: int = 0
+    total_misses: int = 0
+    is_silenced: bool = False
+    silenced_at: Optional[str] = None
+    silence_reason: Optional[str] = None
+    last_missed_at: Optional[str] = None
+    last_success_at: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class TargetInput(TargetBase):
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise ValueError("name is required")
+        return text
+
+    @field_validator("platform", mode="before")
+    @classmethod
+    def _platform(cls, value):
+        text = str(value or "").strip().lower()
+        return text or "whatsapp"
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _kind(cls, value):
+        text = str(value or "").strip().lower()
+        return text or "group"
+
+    @field_validator("link", mode="before")
+    @classmethod
+    def _link(cls, value):
+        return _clean_url(value, "target link")
+
+
+class TargetCollectionBase(BaseModel):
+    name: str
+    description: Optional[str] = None
+    platform: Optional[str] = None
+    kind: Optional[str] = None
+    target_ids: List[int] = []
+
+
+class TargetCollection(TargetCollectionBase):
+    id: Optional[int] = None
+    target_count: int = 0
+    campaign_count: int = 0
+    platform: Optional[str] = None
+    kind: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
 
 
 class OriginGroup(BaseModel):
@@ -217,6 +291,8 @@ class CampaignBase(BaseModel):
     campaign_type: str
     product_id: Optional[int] = None
     group_id: Optional[int] = None
+    target_ids: Optional[List[int]] = None
+    collection_ids: Optional[List[int]] = None
     batch_ids: Optional[List[int]] = None
     client_id: Optional[int] = None
     client_ids: Optional[List[int]] = None
@@ -360,6 +436,107 @@ FEEDBACK_TYPES = ("bug", "improvement", "other")
 FEEDBACK_SEVERITIES = ("low", "medium", "high", "critical")
 FEEDBACK_STATUSES = ("new", "triaged", "done")
 FEEDBACK_TRIAGES = ("accepted", "needs-info", "duplicate", "wontfix", "not-a-bug")
+
+
+# ── Workspaces / accounts / platform targets ────────────────────────────
+class WorkspaceBase(BaseModel):
+    name: str
+    slug: Optional[str] = None
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise ValueError("workspace name is required")
+        return text
+
+
+class Workspace(WorkspaceBase):
+    id: Optional[int] = None
+    account_count: int = 0
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class AccountBase(BaseModel):
+    platform: str
+    label: str
+    auth_mode: str = "mock"
+    credentials_ref: Optional[str] = None
+    is_demo: bool = True
+
+    @field_validator("platform")
+    @classmethod
+    def _platform(cls, value: str) -> str:
+        text = str(value or "").strip().lower()
+        if text not in ("whatsapp", "instagram", "facebook", "linkedin", "x"):
+            raise ValueError("platform must be whatsapp, instagram, facebook, linkedin or x")
+        return text
+
+    @field_validator("auth_mode")
+    @classmethod
+    def _auth(cls, value: str) -> str:
+        text = str(value or "").strip().lower()
+        if text not in ("qr", "oauth", "mock"):
+            raise ValueError("auth_mode must be qr, oauth or mock")
+        return text
+
+    @field_validator("label")
+    @classmethod
+    def _label(cls, value: str) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise ValueError("account label is required")
+        return text
+
+
+class Account(AccountBase):
+    id: Optional[int] = None
+    workspace_id: Optional[int] = None
+    session_dir: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class AccountUpdate(BaseModel):
+    label: Optional[str] = None
+    auth_mode: Optional[str] = None
+    credentials_ref: Optional[str] = None
+    is_demo: Optional[bool] = None
+
+    @field_validator("auth_mode", mode="before")
+    @classmethod
+    def _auth(cls, value):
+        if value is None:
+            return None
+        text = str(value).strip().lower()
+        if text not in ("qr", "oauth", "mock"):
+            raise ValueError("auth_mode must be qr, oauth or mock")
+        return text
+
+
+class PlatformTargetBase(BaseModel):
+    platform: str
+    name: str
+    external_id: Optional[str] = None
+    kind: str = "page"
+    is_active: bool = True
+
+
+class PlatformTarget(PlatformTargetBase):
+    id: Optional[int] = None
+    workspace_id: Optional[int] = None
+    account_id: Optional[int] = None
+    created_at: Optional[str] = None
+
+
+class CloneRequest(BaseModel):
+    source_account_id: int
+    include_products: bool = True
+    include_campaigns: bool = True
+    include_groups: bool = False
+    include_clients: bool = False
 
 
 class FeedbackBase(BaseModel):

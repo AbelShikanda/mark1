@@ -34,6 +34,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from config import DATA_DIR
 from db_logic import get_conn, log
+import scope as app_scope
 
 SEED_JSON = DATA_DIR / "groups_seed.json"
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -232,8 +233,21 @@ def collect_groups(seed: Dict[str, Any]) -> List[Dict[str, Any]]:
     return list(seen.values())
 
 
-def seed_groups(path: Optional[Path] = None) -> Dict[str, int]:
-    """Insert missing groups; fill missing metadata on existing ones."""
+def seed_groups(
+    path: Optional[Path] = None,
+    workspace_id: Optional[int] = None,
+    account_id: Optional[int] = None,
+) -> Dict[str, int]:
+    """Insert missing groups; fill missing metadata on existing ones.
+
+    Scoping mirrors the rest of the app: rows are matched and created inside
+    the active account/workspace so each account owns an independent set.
+    """
+    active = (
+        app_scope.resolve_scope(workspace_id=workspace_id, account_id=account_id)
+        if workspace_id is not None or account_id is not None
+        else app_scope.current_scope()
+    )
     seed = load_seed_source(path)
     groups = collect_groups(seed)
     if not groups:
@@ -241,57 +255,81 @@ def seed_groups(path: Optional[Path] = None) -> Dict[str, int]:
         return {"inserted": 0, "updated": 0, "skipped": 0}
 
     conn = get_conn()
-    existing = {
-        _dedupe_key(row["name"]): dict(row)
-        for row in conn.execute("SELECT * FROM groups").fetchall()
+    token = app_scope.set_scope(active)
+    try:
+        existing = {
+            _dedupe_key(row["name"]): dict(row)
+            for row in conn.execute(
+                "SELECT * FROM groups WHERE COALESCE(account_id, ?) = ?",
+                (app_scope.DEFAULT_ACCOUNT_ID, active.account_id),
+            ).fetchall()
+        }
+
+        inserted = updated = skipped = 0
+        for group in groups:
+            key = _dedupe_key(group["name"])
+            row = existing.get(key)
+            if row is None:
+                conn.execute(
+                    "INSERT INTO targets "
+                    "(name, category, location, n, link, is_my_group, is_core, "
+                    "platform, kind, workspace_id, account_id) "
+                    "VALUES (?, ?, ?, 1, ?, ?, ?, 'whatsapp', 'group', ?, ?)",
+                    (
+                        group["name"], group["topic"], group["region"], group["link"],
+                        1 if group["is_my_group"] else 0, 1 if group["is_core"] else 0,
+                        active.workspace_id, active.account_id,
+                    ),
+                )
+                inserted += 1
+                continue
+
+            changes = []
+            params: List[Any] = []
+            if not row.get("category") and group["topic"]:
+                changes.append("category = ?")
+                params.append(group["topic"])
+            if not row.get("location") and group["region"]:
+                changes.append("location = ?")
+                params.append(group["region"])
+            if not row.get("link") and group["link"]:
+                changes.append("link = ?")
+                params.append(group["link"])
+            if group["is_core"] and not row.get("is_core"):
+                changes.append("is_core = 1")
+            if group["is_my_group"] and not row.get("is_my_group"):
+                changes.append("is_my_group = 1")
+            if changes:
+                params.append(row["id"])
+                conn.execute(
+                    f"UPDATE targets SET {', '.join(changes)} WHERE id = ? "
+                    "AND platform = 'whatsapp' AND kind = 'group'",
+                    tuple(params),
+                )
+                updated += 1
+            else:
+                skipped += 1
+
+        conn.commit()
+    finally:
+        conn.close()
+
+    try:
+        log(
+            "info",
+            f"group seed: {inserted} inserted, {updated} updated, {skipped} unchanged",
+            "seeder",
+        )
+    finally:
+        app_scope.reset_scope(token)
+    return {
+        "inserted": inserted,
+        "updated": updated,
+        "skipped": skipped,
+        "total": len(groups),
+        "workspace_id": active.workspace_id,
+        "account_id": active.account_id,
     }
-
-    inserted = updated = skipped = 0
-    for group in groups:
-        key = _dedupe_key(group["name"])
-        row = existing.get(key)
-        if row is None:
-            conn.execute(
-                "INSERT INTO groups (name, category, location, n, link, is_my_group, is_core) "
-                "VALUES (?, ?, ?, 1, ?, ?, ?)",
-                (
-                    group["name"], group["topic"], group["region"], group["link"],
-                    1 if group["is_my_group"] else 0, 1 if group["is_core"] else 0,
-                ),
-            )
-            inserted += 1
-            continue
-
-        changes = []
-        params: List[Any] = []
-        if not row.get("category") and group["topic"]:
-            changes.append("category = ?")
-            params.append(group["topic"])
-        if not row.get("location") and group["region"]:
-            changes.append("location = ?")
-            params.append(group["region"])
-        if not row.get("link") and group["link"]:
-            changes.append("link = ?")
-            params.append(group["link"])
-        if group["is_core"] and not row.get("is_core"):
-            changes.append("is_core = 1")
-        if group["is_my_group"] and not row.get("is_my_group"):
-            changes.append("is_my_group = 1")
-        if changes:
-            params.append(row["id"])
-            conn.execute(f"UPDATE groups SET {', '.join(changes)} WHERE id = ?", tuple(params))
-            updated += 1
-        else:
-            skipped += 1
-
-    conn.commit()
-    conn.close()
-    log(
-        "info",
-        f"group seed: {inserted} inserted, {updated} updated, {skipped} unchanged",
-        "seeder",
-    )
-    return {"inserted": inserted, "updated": updated, "skipped": skipped, "total": len(groups)}
 
 
 def has_seed_source() -> bool:
@@ -309,11 +347,51 @@ def has_seed_source() -> bool:
     return False
 
 
+def _account_target_count(account_id: int) -> int:
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM targets WHERE COALESCE(account_id, 1) = ?",
+            (account_id,),
+        ).fetchone()
+        return int(row["c"]) if row else 0
+    finally:
+        conn.close()
+
+
 def maybe_seed_groups() -> Optional[Dict[str, int]]:
-    """Seed whenever a source file is present; the import is idempotent."""
+    """Seed the default account and empty demo accounts.
+
+    Seeding every account would copy one workspace's marketing groups into
+    unrelated live accounts (for example CSE) on every restart. The default
+    account still gets the starter set on a brand-new install, and demo
+    accounts remain safe to populate; live non-default accounts stay empty
+    until the user adds targets explicitly.
+    """
     if not has_seed_source():
         return None
-    return seed_groups()
+    accounts = app_scope.all_accounts()
+    if not accounts:
+        return seed_groups()
+
+    default_id = int(accounts[0]["account_id"])
+    combined = {"inserted": 0, "updated": 0, "skipped": 0, "total": 0, "accounts": 0}
+    for account in accounts:
+        account_id = int(account["account_id"])
+        if account_id != default_id and not bool(account["is_demo"]):
+            continue
+        if _account_target_count(account_id) > 0:
+            continue
+        try:
+            active = app_scope.resolve_scope(account_id=account_id)
+        except app_scope.ScopeNotFound:
+            continue
+        with app_scope.use_scope(active):
+            result = seed_groups()
+        for key in ("inserted", "updated", "skipped", "total"):
+            combined[key] += int(result.get(key, 0))
+        combined["accounts"] += 1
+    return combined
 
 
 if __name__ == "__main__":

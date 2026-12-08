@@ -61,13 +61,27 @@ def _dicts(rows) -> List[Dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-def active_run_id() -> Optional[int]:
+def _scope_ids(account_id: Optional[int] = None) -> tuple[int, int]:
+    if account_id is not None:
+        import scope
+
+        s = scope.resolve_scope(account_id=account_id)
+        return s.account_id, s.workspace_id
+    import scope
+
+    s = scope.current_scope()
+    return s.account_id, s.workspace_id
+
+
+def active_run_id(account_id: Optional[int] = None) -> Optional[int]:
+    aid, _ = _scope_ids(account_id)
     conn = get_conn()
     row = conn.execute(
-        "SELECT id FROM campaign_runs WHERE status IN ({}) ORDER BY id DESC LIMIT 1".format(
+        "SELECT id FROM campaign_runs WHERE COALESCE(account_id, 1) = ? "
+        "AND status IN ({}) ORDER BY id DESC LIMIT 1".format(
             ",".join("?" for _ in ACTIVE_STATUSES)
         ),
-        ACTIVE_STATUSES,
+        (aid,) + ACTIVE_STATUSES,
     ).fetchone()
     conn.close()
     return int(row["id"]) if row else None
@@ -130,18 +144,21 @@ def consume_skip(campaign_id: int) -> bool:
 
 def start_run(campaign: Dict[str, Any], product: Optional[Dict[str, Any]] = None) -> int:
     clear_skip(campaign["id"])
+    aid, wid = _scope_ids(campaign.get("account_id"))
     conn = get_conn()
     cur = conn.execute(
         "INSERT INTO campaign_runs "
         "(campaign_id, campaign_name, campaign_type, status, phase, product_id, "
-        " product_name, started_at, last_update) "
-        "VALUES (?, ?, ?, 'starting', 'resolving_targets', ?, ?, datetime('now'), datetime('now'))",
+        " product_name, account_id, workspace_id, started_at, last_update) "
+        "VALUES (?, ?, ?, 'starting', 'resolving_targets', ?, ?, ?, ?, datetime('now'), datetime('now'))",
         (
             campaign["id"],
             campaign.get("name"),
             campaign.get("campaign_type"),
             (product or {}).get("id"),
             (product or {}).get("name"),
+            aid,
+            wid,
         ),
     )
     run_id = int(cur.lastrowid)
@@ -267,14 +284,15 @@ def create_run_targets(
     if not run_id:
         return 0
     batch_no = batch_no or next_batch_no(run_id)
+    aid, wid = _scope_ids()
     inserted = 0
     conn = get_conn()
     for index, target in enumerate(targets):
         cur = conn.execute(
             "INSERT OR IGNORE INTO campaign_run_targets "
             "(run_id, campaign_id, batch_no, queue_index, target_type, target_id, "
-            " target_name, source_name, status) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
+            " target_name, source_name, status, account_id, workspace_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
             (
                 run_id,
                 campaign_id,
@@ -284,6 +302,8 @@ def create_run_targets(
                 target.get("id"),
                 target.get("name"),
                 source_name,
+                aid,
+                wid,
             ),
         )
         inserted += 1 if cur.rowcount else 0
@@ -421,11 +441,12 @@ def record_target_result(
         (status, message, target_name, run_id, target_type, target_id),
     )
     if cur.rowcount == 0:
+        aid, wid = _scope_ids()
         conn.execute(
             "INSERT INTO campaign_run_targets "
             "(run_id, campaign_id, target_type, target_id, target_name, status, "
-            " attempts, message, started_at, finished_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, 1, ?, datetime('now'), datetime('now'))",
+            " attempts, message, started_at, finished_at, account_id, workspace_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1, ?, datetime('now'), datetime('now'), ?, ?)",
             (
                 run_id,
                 campaign_id or 0,
@@ -434,6 +455,8 @@ def record_target_result(
                 target_name,
                 status,
                 message,
+                aid,
+                wid,
             ),
         )
     conn.commit()
@@ -469,6 +492,7 @@ def record_event(
     if not message:
         return
     conn = get_conn()
+    aid, wid = _scope_ids()
     if campaign_id is None and run_id:
         row = conn.execute(
             "SELECT campaign_id FROM campaign_runs WHERE id = ?", (run_id,)
@@ -477,7 +501,7 @@ def record_event(
     conn.execute(
         "INSERT INTO campaign_run_events "
         "(run_id, campaign_id, level, event_type, target_type, target_id, "
-        " target_name, message) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        " target_name, message, account_id, workspace_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             run_id,
             campaign_id,
@@ -487,6 +511,8 @@ def record_event(
             target_id,
             target_name,
             message,
+            aid,
+            wid,
         ),
     )
     conn.commit()
@@ -500,19 +526,26 @@ def record_event(
 # ── read helpers used by the live API ────────────────────────────────────
 
 
-def get_run(run_id: int) -> Optional[Dict[str, Any]]:
+def get_run(run_id: int, account_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    aid, _ = _scope_ids(account_id)
     conn = get_conn()
-    row = conn.execute("SELECT * FROM campaign_runs WHERE id = ?", (run_id,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM campaign_runs WHERE id = ? AND COALESCE(account_id, 1) = ?",
+        (run_id, aid),
+    ).fetchone()
     conn.close()
     return _row_dict(row)
 
 
-def get_active_run(campaign_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+def get_active_run(
+    campaign_id: Optional[int] = None, account_id: Optional[int] = None
+) -> Optional[Dict[str, Any]]:
+    aid, _ = _scope_ids(account_id)
     conn = get_conn()
-    sql = "SELECT * FROM campaign_runs WHERE status IN ({})".format(
+    sql = "SELECT * FROM campaign_runs WHERE COALESCE(account_id, 1) = ? AND status IN ({})".format(
         ",".join("?" for _ in ACTIVE_STATUSES)
     )
-    params: List[Any] = list(ACTIVE_STATUSES)
+    params: List[Any] = [aid] + list(ACTIVE_STATUSES)
     if campaign_id is not None:
         sql += " AND campaign_id = ?"
         params.append(campaign_id)
@@ -522,12 +555,15 @@ def get_active_run(campaign_id: Optional[int] = None) -> Optional[Dict[str, Any]
     return _row_dict(row)
 
 
-def list_runs(limit: int = 20, campaign_id: Optional[int] = None) -> List[Dict[str, Any]]:
+def list_runs(
+    limit: int = 20, campaign_id: Optional[int] = None, account_id: Optional[int] = None
+) -> List[Dict[str, Any]]:
+    aid, _ = _scope_ids(account_id)
     conn = get_conn()
-    sql = "SELECT * FROM campaign_runs"
-    params: List[Any] = []
+    sql = "SELECT * FROM campaign_runs WHERE COALESCE(account_id, 1) = ?"
+    params: List[Any] = [aid]
     if campaign_id is not None:
-        sql += " WHERE campaign_id = ?"
+        sql += " AND campaign_id = ?"
         params.append(campaign_id)
     sql += " ORDER BY id DESC LIMIT ?"
     params.append(max(1, min(int(limit), 200)))
