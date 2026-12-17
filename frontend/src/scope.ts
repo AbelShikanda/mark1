@@ -25,7 +25,11 @@ export type AccountInfo = {
   platform_label?: string;
   platform_badge?: string;
   capabilities?: PlatformCapabilities;
+  connection_state?: string | null;
+  connection_message?: string | null;
+  connection_updated_at?: string | null;
   created_at?: string | null;
+  updated_at?: string | null;
 };
 
 export type WorkspaceInfo = {
@@ -34,6 +38,7 @@ export type WorkspaceInfo = {
   slug?: string | null;
   account_count: number;
   created_at?: string | null;
+  updated_at?: string | null;
 };
 
 export type ScopeInfo = {
@@ -93,7 +98,7 @@ const PLATFORM_STYLES: Record<string, string> = {
   instagram: 'bg-pink-100 text-pink-800 dark:bg-pink-950/60 dark:text-pink-300',
   facebook: 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300',
   linkedin: 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300',
-  x: 'bg-slate-200 text-slate-800 dark:bg-[#161616] dark:text-neutral-200',
+  x: 'bg-slate-200 text-slate-800 dark:bg-surface-3 dark:text-neutral-200',
 };
 
 export function platformBadgeClass(platform: string): string {

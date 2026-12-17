@@ -16,11 +16,11 @@ React and TypeScript are not alternatives: React is a UI framework typically wri
 ## WhatsApp automation: Playwright (headed Chrome)
 - Visible Chromium window so the user can see WhatsApp Web in action.
 - Persistent user-data-dir session, disabled Blink AutomationControlled, random typing/post delays.
-- No cmd shell popup: the desktop shortcut runs `launch-hidden.vbs` → `run.bat`, which builds the frontend and starts the single FastAPI server on :8000. One origin, one database.
+- No cmd shell popup: the desktop shortcut runs `launch-hidden.vbs` → `run.bat`, which builds the frontend and starts the single FastAPI server on :8299. One origin, one database.
 
 ## Running it
-- End user: Marketing Bot shortcut → builds `frontend/dist`, serves it from FastAPI on `http://127.0.0.1:8000`, opens the browser.
-- Dev (optional): `uvicorn --reload` on :8000 + `npm run dev` on :5173 (API base from `.env.development`). The shortcut never uses dev mode.
+- End user: Marketing Bot shortcut → builds `frontend/dist`, serves it from FastAPI on `http://127.0.0.1:8299`, opens the browser.
+- Dev (optional): `uvicorn --reload` on :8299 + `npm run dev` on :5173 (API base from `.env.development`). The shortcut never uses dev mode.
 
 ## WhatsApp business rules (implemented)
 - Products: name + link OR image + name OR image + name + link; optional description; category nullable; full edit/update (name, description, link, image, category) and delete without re-creating; status isPosted | isNotPosted | isPending; when every product is posted all are reset to isNotPosted; isPending means "selected by a scheduled campaign, not yet posted" and clears on post; equitable-but-random category rotation; attached images are sent to WhatsApp as an image + caption, not text-only.

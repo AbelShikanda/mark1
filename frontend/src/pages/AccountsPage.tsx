@@ -1,33 +1,30 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, getErrorMessage, type StoredScope } from '../api';
-import ErrorBanner from '../components/ErrorBanner';
-import PageHeader from '../components/PageHeader';
 import {
-  ACTION_BTN,
-  ACTION_BTN_NEUTRAL,
-  BTN_PRIMARY,
-  BTN_SECONDARY,
-  CARD_PAD,
-  INPUT,
-  MUTED,
-  NOTICE_SUCCESS,
-  SUBPANEL,
-  TABLE,
-  TABLE_WRAP,
-  TD,
-  TH,
-  THEAD_ROW,
-  ROW,
-} from '../ui';
-import {
-  PLATFORM_ORDER,
-  platformBadgeClass,
   platformLabel,
   type AccountInfo,
   type ScopeInfo,
   type WorkspaceInfo,
   type WorkspaceTemplateInfo,
 } from '../scope';
+import AccountManagement, { type CreateAccountPayload } from './accounts/AccountManagement';
+import { ActiveScopePanel, PublishingTargetsPanel } from './accounts/ActiveScopePanel';
+import TemplatesPanel from './accounts/TemplatesPanel';
+import WorkspaceManagement from './accounts/WorkspaceManagement';
+import {
+  AuthModeBadge,
+  EnvironmentBadge,
+  Icon,
+  InlineBanner,
+  Modal,
+  PlatformAvatar,
+  SECONDARY_BTN,
+  Spinner,
+  TEXT_MUTED,
+  TEXT_PRIMARY,
+  TEXT_SECONDARY,
+  cx,
+} from './accounts/ui';
 
 type Props = {
   scopeInfo: ScopeInfo | null;
@@ -36,503 +33,433 @@ type Props = {
   onOpenTargets?: () => void;
 };
 
-const AUTH_MODES = ['mock', 'oauth', 'qr'];
-
-function DemoBadge({ isDemo }: { isDemo: boolean }) {
-  return isDemo ? (
-    <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-      DEMO
-    </span>
-  ) : (
-    <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
-      Live
-    </span>
-  );
-}
-
-function PlatformBadge({ platform }: { platform: string }) {
-  const badge = platform === 'whatsapp' ? 'WA' : platform === 'instagram' ? 'IG' : platform === 'facebook' ? 'FB' : platform === 'linkedin' ? 'IN' : 'X';
-  return (
-    <span className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium ${platformBadgeClass(platform)}`}>
-      <span aria-hidden>{badge}</span>
-      {platformLabel(platform)}
-    </span>
-  );
-}
+type DetailsRequest = { accountId: number; nonce: number };
 
 export default function AccountsPage({ scopeInfo, onScopeChange, onRefreshScope, onOpenTargets }: Props) {
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [accounts, setAccounts] = useState<AccountInfo[]>([]);
   const [templates, setTemplates] = useState<WorkspaceTemplateInfo[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [pending, setPending] = useState<Record<string, boolean>>({});
+  const pendingRef = useRef<Set<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const [workspaceName, setWorkspaceName] = useState('');
-  const [accountWorkspaceId, setAccountWorkspaceId] = useState<number | null>(scopeInfo?.workspace_id ?? null);
-  const [accountLabel, setAccountLabel] = useState('');
-  const [accountPlatform, setAccountPlatform] = useState('whatsapp');
-  const [accountAuth, setAccountAuth] = useState('mock');
-  const [accountDemo, setAccountDemo] = useState(true);
-
-  const [templateName, setTemplateName] = useState('');
-  const [templateKind, setTemplateKind] = useState<'product' | 'campaign'>('product');
+  const [switchOpen, setSwitchOpen] = useState(false);
+  const [detailsRequest, setDetailsRequest] = useState<DetailsRequest | null>(null);
 
   const activeWorkspaceId = scopeInfo?.workspace_id ?? null;
   const activeAccountId = scopeInfo?.account_id ?? null;
-
-  const load = useCallback(async () => {
-    try {
-      const [wsRes, tplRes] = await Promise.all([
-        api.get<WorkspaceInfo[]>('/workspaces'),
-        api.get<WorkspaceTemplateInfo[]>('/workspace-templates'),
-      ]);
-      setWorkspaces(Array.isArray(wsRes.data) ? wsRes.data : []);
-      setTemplates(Array.isArray(tplRes.data) ? tplRes.data : []);
-      if (activeWorkspaceId) {
-        const acctRes = await api.get<AccountInfo[]>('/accounts', {
-          params: { workspace_id: activeWorkspaceId },
-        });
-        setAccounts(Array.isArray(acctRes.data) ? acctRes.data : []);
-      } else {
-        setAccounts([]);
-      }
-    } catch (err) {
-      setError(getErrorMessage(err));
-    }
-  }, [activeWorkspaceId, activeAccountId]);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  useEffect(() => {
-    setAccountWorkspaceId(activeWorkspaceId);
-  }, [activeWorkspaceId]);
 
   const activeWorkspace = useMemo(
     () => workspaces.find((workspace) => workspace.id === activeWorkspaceId) ?? null,
     [workspaces, activeWorkspaceId],
   );
-  const activeAccount = useMemo(
-    () => accounts.find((account) => account.id === activeAccountId) ?? null,
-    [accounts, activeAccountId],
-  );
+  const activeAccount = useMemo(() => {
+    if (!activeAccountId) return null;
+    return (
+      accounts.find((account) => account.id === activeAccountId) ??
+      scopeInfo?.accounts.find((account) => account.id === activeAccountId) ??
+      null
+    );
+  }, [accounts, scopeInfo, activeAccountId]);
 
-  const withBusy = async (fn: () => Promise<void>) => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
+  const fetchAll = useCallback(async () => {
+    const [wsRes, tplRes] = await Promise.all([
+      api.get<WorkspaceInfo[]>('/workspaces'),
+      api.get<WorkspaceTemplateInfo[]>('/workspace-templates'),
+    ]);
+    let acctData: AccountInfo[] = [];
+    if (activeWorkspaceId) {
+      const acctRes = await api.get<AccountInfo[]>('/accounts', {
+        params: { workspace_id: activeWorkspaceId },
+      });
+      acctData = Array.isArray(acctRes.data) ? acctRes.data : [];
+    }
+    return {
+      workspaces: Array.isArray(wsRes.data) ? wsRes.data : [],
+      templates: Array.isArray(tplRes.data) ? tplRes.data : [],
+      accounts: acctData,
+    };
+  }, [activeWorkspaceId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    fetchAll()
+      .then((data) => {
+        if (cancelled) return;
+        setWorkspaces(data.workspaces);
+        setTemplates(data.templates);
+        setAccounts(data.accounts);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(getErrorMessage(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchAll]);
+
+  const refresh = useCallback(async () => {
     try {
-      await fn();
-      await load();
+      const data = await fetchAll();
+      setWorkspaces(data.workspaces);
+      setTemplates(data.templates);
+      setAccounts(data.accounts);
     } catch (err) {
       setError(getErrorMessage(err));
-    } finally {
-      setBusy(false);
     }
-  };
+  }, [fetchAll]);
 
-  const createWorkspace = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!workspaceName.trim()) return;
-    withBusy(async () => {
-      const res = await api.post<WorkspaceInfo>('/workspaces', { name: workspaceName.trim() });
-      setWorkspaceName('');
+  const isPending = useCallback((key: string) => Boolean(pending[key]), [pending]);
+
+  const runOp = useCallback(async (key: string, fn: () => Promise<void>): Promise<boolean> => {
+    if (pendingRef.current.has(key)) return false;
+    pendingRef.current.add(key);
+    setPending((prev) => ({ ...prev, [key]: true }));
+    setError(null);
+    try {
+      await fn();
+      return true;
+    } catch (err) {
+      setError(getErrorMessage(err));
+      return false;
+    } finally {
+      pendingRef.current.delete(key);
+      setPending((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  }, []);
+
+  /* ── Workspaces ─────────────────────────────────────────────────────── */
+
+  const createWorkspace = (name: string, slug: string) =>
+    runOp('ws:create', async () => {
+      const res = await api.post<WorkspaceInfo>('/workspaces', slug ? { name, slug } : { name });
       setNotice(`Workspace “${res.data.name}” created.`);
+      await refresh();
       await onRefreshScope();
     });
-  };
 
-  const switchWorkspace = async (workspace: WorkspaceInfo) => {
-    setError(null);
-    await onScopeChange({ workspaceId: workspace.id, accountId: null });
-  };
+  const switchWorkspace = (workspace: WorkspaceInfo) =>
+    runOp(`ws:switch:${workspace.id}`, async () => {
+      await onScopeChange({ workspaceId: workspace.id, accountId: null });
+    });
 
-  const deleteWorkspace = (workspace: WorkspaceInfo) => {
-    if (!window.confirm(`Delete workspace “${workspace.name}”? It must have no accounts.`)) return;
-    withBusy(async () => {
+  const renameWorkspace = (workspace: WorkspaceInfo, name: string) =>
+    runOp(`ws:rename:${workspace.id}`, async () => {
+      const res = await api.patch<WorkspaceInfo>(`/workspaces/${workspace.id}`, { name });
+      setNotice(`Workspace renamed to “${res.data.name}”.`);
+      await refresh();
+      await onRefreshScope();
+    });
+
+  const deleteWorkspace = (workspace: WorkspaceInfo) =>
+    runOp(`ws:delete:${workspace.id}`, async () => {
       await api.delete(`/workspaces/${workspace.id}`);
+      setNotice(`Workspace “${workspace.name}” deleted.`);
       if (workspace.id === activeWorkspaceId) {
         await onScopeChange({ workspaceId: null, accountId: null });
+      } else {
+        await refresh();
+        await onRefreshScope();
       }
     });
-  };
 
-  const createAccount = (e: React.FormEvent) => {
-    e.preventDefault();
-    const targetWorkspaceId = accountWorkspaceId ?? activeWorkspaceId;
-    if (!targetWorkspaceId || !accountLabel.trim()) return;
-    withBusy(async () => {
-      const res = await api.post<AccountInfo>(`/workspaces/${targetWorkspaceId}/accounts`, {
-        platform: accountPlatform,
-        label: accountLabel.trim(),
-        auth_mode: accountAuth,
-        is_demo: accountDemo,
-      });
-      setAccountLabel('');
-      setNotice(`Account “${res.data.label}” created.`);
+  /* ── Accounts ───────────────────────────────────────────────────────── */
+
+  const createAccount = (workspaceId: number, payload: CreateAccountPayload) =>
+    runOp('acct:create', async () => {
+      const res = await api.post<AccountInfo>(`/workspaces/${workspaceId}/accounts`, payload);
+      const target = workspaces.find((workspace) => workspace.id === workspaceId);
+      setNotice(
+        `Account “${res.data.label}” created in “${target?.name ?? 'workspace'}”. Your active scope was not changed.`,
+      );
+      await refresh();
       await onRefreshScope();
-      await onScopeChange({ workspaceId: targetWorkspaceId, accountId: res.data.id });
     });
-  };
 
-  const switchAccount = async (account: AccountInfo) => {
-    setError(null);
-    await onScopeChange({ workspaceId: account.workspace_id, accountId: account.id });
-  };
+  const switchAccount = (account: AccountInfo) =>
+    runOp(`acct:switch:${account.id}`, async () => {
+      await onScopeChange({ workspaceId: account.workspace_id, accountId: account.id });
+    });
 
-  const updateAuthMode = (account: AccountInfo, authMode: string) => {
-    withBusy(async () => {
+  const updateAuthMode = (account: AccountInfo, authMode: string) =>
+    runOp(`acct:auth:${account.id}`, async () => {
       await api.patch(`/accounts/${account.id}`, { auth_mode: authMode });
       setNotice(`“${account.label}” now uses ${authMode.toUpperCase()}.`);
+      await refresh();
       await onRefreshScope();
     });
-  };
 
-  const deleteAccount = (account: AccountInfo) => {
-    if (!window.confirm(`Delete account “${account.label}”? Its products and history stay in the database but are no longer shown.`)) return;
-    withBusy(async () => {
+  const renameAccount = (account: AccountInfo, label: string) =>
+    runOp(`acct:rename:${account.id}`, async () => {
+      const res = await api.patch<AccountInfo>(`/accounts/${account.id}`, { label });
+      setNotice(`Account renamed to “${res.data.label}”.`);
+      await refresh();
+      await onRefreshScope();
+    });
+
+  const deleteAccount = (account: AccountInfo) =>
+    runOp(`acct:delete:${account.id}`, async () => {
       await api.delete(`/accounts/${account.id}`);
+      setNotice(`Account “${account.label}” deleted.`);
       if (account.id === activeAccountId) {
         await onScopeChange({ workspaceId: activeWorkspaceId, accountId: null });
+        await onRefreshScope();
+      } else {
+        await refresh();
+        await onRefreshScope();
       }
     });
-  };
 
-  const createTemplate = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeAccountId || !templateName.trim()) return;
-    withBusy(async () => {
+  /* ── Templates ──────────────────────────────────────────────────────── */
+
+  const createTemplate = (name: string, kind: 'product' | 'campaign') =>
+    runOp('tpl:create', async () => {
+      if (!activeAccountId) throw new Error('Switch to an account to snapshot its data.');
       const res = await api.post<{ row_count: number }>('/workspace-templates', {
-        kind: templateKind,
-        name: templateName.trim(),
+        kind,
+        name,
         source_account_id: activeAccountId,
       });
-      setTemplateName('');
-      setNotice(`Template saved with ${res.data.row_count} row${res.data.row_count === 1 ? '' : 's'}.`);
+      setNotice(
+        `Template “${name}” saved with ${res.data.row_count} row${res.data.row_count === 1 ? '' : 's'}.`,
+      );
+      await refresh();
     });
-  };
 
-  const cloneTemplate = (template: WorkspaceTemplateInfo) => {
-    if (!activeAccountId) return;
-    withBusy(async () => {
+  const cloneTemplate = (template: WorkspaceTemplateInfo, accountId: number) =>
+    runOp(`tpl:clone:${template.id}`, async () => {
       const res = await api.post<{ created: number }>(`/workspace-templates/${template.id}/clone`, {
-        account_id: activeAccountId,
+        account_id: accountId,
       });
-      setNotice(`Cloned ${res.data.created} ${template.kind} row${res.data.created === 1 ? '' : 's'} into “${activeAccount?.label ?? 'this account'}”.`);
+      const dest = accounts.find((account) => account.id === accountId);
+      setNotice(
+        `Cloned ${res.data.created} ${template.kind === 'product' ? 'product' : 'campaign'} row${
+          res.data.created === 1 ? '' : 's'
+        } into “${dest?.label ?? activeAccount?.label ?? 'active account'}”.`,
+      );
+      await refresh();
     });
+
+  const deleteTemplate = (template: WorkspaceTemplateInfo) =>
+    runOp(`tpl:delete:${template.id}`, async () => {
+      await api.delete(`/workspace-templates/${template.id}`);
+      setNotice(`Template “${template.name}” deleted.`);
+      await refresh();
+    });
+
+  /* ── Derived presentation values ────────────────────────────────────── */
+
+  const totalWorkspaces = workspaces.length;
+  const totalAccounts = useMemo(
+    () => workspaces.reduce((sum, workspace) => sum + (workspace.account_count || 0), 0),
+    [workspaces],
+  );
+
+  const openActiveDetails = () => {
+    if (!activeAccountId) return;
+    setError(null);
+    setDetailsRequest({ accountId: activeAccountId, nonce: Date.now() });
   };
 
-  const deleteTemplate = (template: WorkspaceTemplateInfo) => {
-    if (!window.confirm(`Delete template “${template.name}”?`)) return;
-    withBusy(async () => {
-      await api.delete(`/workspace-templates/${template.id}`);
-    });
+  const handleSwitchFromModal = async (account: AccountInfo) => {
+    const ok = await switchAccount(account);
+    if (ok) setSwitchOpen(false);
   };
+
+  const activePlatform = activeAccount?.platform ?? scopeInfo?.platform ?? 'whatsapp';
 
   return (
-    <div className="space-y-4">
-      <PageHeader
-        title="Workspaces & Accounts"
-        description="One dashboard, many isolated workspaces and platform accounts. Switch scope from the sidebar."
+    <div className="space-y-6 pb-8">
+      {/* Hero header */}
+      <header className="relative overflow-hidden rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6 dark:border-line/[0.13] dark:bg-gradient-to-br dark:from-surface-2 dark:via-surface-1 dark:to-surface-0">
+        <div
+          aria-hidden
+          className="pointer-events-none absolute -right-20 -top-28 h-72 w-72 rounded-full bg-accent/20 blur-3xl"
+        />
+        <div
+          aria-hidden
+          className="pointer-events-none absolute -bottom-32 left-1/3 h-56 w-56 rounded-full bg-cyan-400/10 blur-3xl"
+        />
+        <div className="relative flex flex-col gap-5 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex min-w-0 items-start gap-4">
+            <div className="relative shrink-0">
+              <div
+                aria-hidden
+                className="absolute inset-0 rounded-2xl bg-accent/50 blur-xl"
+              />
+              <div className="relative flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-accent to-accent-strong text-white shadow-[0_16px_40px_-14px_rgb(var(--accent-rgb)/0.95)] ring-1 ring-white/15">
+                <Icon name="whatsapp" className="h-7 w-7" strokeWidth={1.7} />
+              </div>
+            </div>
+            <div className="min-w-0">
+              <p className={cx('text-[11px] font-bold uppercase tracking-[0.18em]', TEXT_MUTED)}>
+                Account command centre
+              </p>
+              <h1 className={cx('mt-1 text-2xl font-bold tracking-tight sm:text-3xl', TEXT_PRIMARY)}>
+                Workspaces &amp; Accounts
+              </h1>
+              <p className={cx('mt-2 max-w-2xl text-sm leading-relaxed', TEXT_SECONDARY)}>
+                Manage your connected platforms, workspaces, bot accounts and reusable templates from one
+                place.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+            <div className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2 text-xs dark:border-line/[0.14] dark:bg-surface-2/80">
+              <Icon name="building" className="h-4 w-4 text-accent dark:text-accent-soft" />
+              <span className={TEXT_MUTED}>Workspaces</span>
+              <span className={cx('font-semibold', TEXT_PRIMARY)}>
+                {loading ? '—' : totalWorkspaces}
+              </span>
+            </div>
+            <div className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2 text-xs dark:border-line/[0.14] dark:bg-surface-2/80">
+              <Icon name="layers" className="h-4 w-4 text-cyan-500 dark:text-cyan-300" />
+              <span className={TEXT_MUTED}>Accounts</span>
+              <span className={cx('font-semibold', TEXT_PRIMARY)}>
+                {loading ? '—' : totalAccounts}
+              </span>
+            </div>
+            <div className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2 text-xs dark:border-line/[0.14] dark:bg-surface-2/80">
+              <PlatformAvatar platform={activePlatform} size="sm" />
+              <span className={cx('font-medium', TEXT_SECONDARY)}>
+                {platformLabel(activePlatform)}
+              </span>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {error && <InlineBanner tone="error" message={error} onDismiss={() => setError(null)} />}
+      {notice && <InlineBanner tone="success" message={notice} onDismiss={() => setNotice(null)} />}
+
+      <ActiveScopePanel
+        scopeInfo={scopeInfo}
+        activeAccount={activeAccount}
+        onOpenDetails={openActiveDetails}
+        onSwitchAccount={() => setSwitchOpen(true)}
       />
 
-      <ErrorBanner message={error} onDismiss={() => setError(null)} />
-      {notice && (
-        <div className={`flex items-start justify-between gap-3 ${NOTICE_SUCCESS}`}>
-          <span>{notice}</span>
-          <button type="button" onClick={() => setNotice(null)} className="text-xs hover:underline">
-            Dismiss
-          </button>
-        </div>
-      )}
+      <WorkspaceManagement
+        workspaces={workspaces}
+        activeWorkspaceId={activeWorkspaceId}
+        activeWorkspaceAccounts={accounts}
+        loading={loading}
+        isPending={isPending}
+        error={error}
+        onClearError={() => setError(null)}
+        onCreate={createWorkspace}
+        onSwitch={switchWorkspace}
+        onRename={renameWorkspace}
+        onDelete={deleteWorkspace}
+      />
 
-      <div className={`${CARD_PAD} flex flex-wrap items-center gap-3 text-sm`}>
-        <span className={MUTED}>Active scope</span>
-        <span className="font-semibold">{scopeInfo?.workspace_name ?? '…'}</span>
-        <span className={MUTED}>/</span>
-        <span className="font-semibold">{scopeInfo?.account_label ?? '…'}</span>
-        {scopeInfo && <PlatformBadge platform={scopeInfo.platform} />}
-        {scopeInfo && <DemoBadge isDemo={scopeInfo.is_demo} />}
-        <span className={`text-xs ${MUTED}`}>account #{scopeInfo?.account_id ?? '—'} · workspace #{scopeInfo?.workspace_id ?? '—'}</span>
-      </div>
+      <AccountManagement
+        workspaces={workspaces}
+        accounts={accounts}
+        activeWorkspaceId={activeWorkspaceId}
+        activeWorkspaceName={activeWorkspace?.name ?? scopeInfo?.workspace_name ?? null}
+        activeAccountId={activeAccountId}
+        loading={loading}
+        isPending={isPending}
+        error={error}
+        onClearError={() => setError(null)}
+        onCreate={createAccount}
+        onSwitch={switchAccount}
+        onUpdateAuth={updateAuthMode}
+        onRename={renameAccount}
+        onDelete={deleteAccount}
+        detailsRequest={detailsRequest}
+      />
 
-      {/* Workspaces */}
-      <section className="space-y-2">
-        <h2 className="text-lg font-semibold">Workspaces</h2>
-        <div className={CARD_PAD}>
-          <form onSubmit={createWorkspace} className="flex flex-wrap items-end gap-2">
-            <input
-              className={`${INPUT} min-w-[220px] flex-1`}
-              placeholder="New workspace name"
-              value={workspaceName}
-              onChange={(e) => setWorkspaceName(e.target.value)}
-            />
-            <button className={BTN_PRIMARY} disabled={busy || !workspaceName.trim()}>
-              Create workspace
-            </button>
-          </form>
-        </div>
-        <div className={TABLE_WRAP}>
-          <table className={TABLE}>
-            <thead className={THEAD_ROW}>
-              <tr>
-                <th className={TH}>Workspace</th>
-                <th className={TH}>Accounts</th>
-                <th className={TH}>Status</th>
-                <th className={TH}>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {workspaces.length === 0 && (
-                <tr>
-                  <td className={TD} colSpan={4}>
-                    <span className={MUTED}>No workspaces yet.</span>
-                  </td>
-                </tr>
-              )}
-              {workspaces.map((workspace) => {
-                const active = workspace.id === activeWorkspaceId;
-                return (
-                  <tr key={workspace.id} className={active ? 'bg-indigo-50/60 dark:bg-indigo-950/30' : ROW}>
-                    <td className={TD}>
-                      <div className="font-medium">{workspace.name}</div>
-                      {workspace.slug && <div className={`text-xs ${MUTED}`}>{workspace.slug}</div>}
-                    </td>
-                    <td className={TD}>{workspace.account_count}</td>
-                    <td className={TD}>{active ? 'Active' : '—'}</td>
-                    <td className={TD}>
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          className={ACTION_BTN}
-                          onClick={() => switchWorkspace(workspace)}
-                          disabled={active || busy || workspace.account_count === 0}
-                          title={workspace.account_count === 0 ? 'Add an account to this workspace first' : undefined}
-                        >
-                          Switch to
-                        </button>
-                        <button
-                          type="button"
-                          className={`${ACTION_BTN_NEUTRAL} border-red-300 text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/50`}
-                          onClick={() => deleteWorkspace(workspace)}
-                          disabled={busy || workspace.account_count > 0}
-                          title={workspace.account_count > 0 ? 'Move or delete this workspace’s accounts first' : undefined}
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </section>
+      <PublishingTargetsPanel activeAccount={activeAccount} onOpenTargets={onOpenTargets} />
 
-      {/* Accounts in the active workspace */}
-      <section className="space-y-2">
-        <h2 className="text-lg font-semibold">
-          Accounts in {activeWorkspace?.name ?? 'this workspace'}
-        </h2>
-        {!activeWorkspaceId && <p className={MUTED}>Select or create a workspace first.</p>}
-        {activeWorkspaceId && (
-          <>
-            <div className={CARD_PAD}>
-              <form onSubmit={createAccount} className="grid grid-cols-1 gap-2 md:grid-cols-6">
-                <select
-                  className={`${INPUT} md:col-span-2`}
-                  value={accountWorkspaceId ?? ''}
-                  onChange={(e) => setAccountWorkspaceId(Number(e.target.value) || null)}
-                  title="Workspace for the new account"
-                >
-                  {workspaces.map((workspace) => (
-                    <option key={workspace.id} value={workspace.id}>
-                      {workspace.name}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  className={`${INPUT} md:col-span-2`}
-                  placeholder="Account label (e.g. Nairobi shop)"
-                  value={accountLabel}
-                  onChange={(e) => setAccountLabel(e.target.value)}
-                />
-                <select className={INPUT} value={accountPlatform} onChange={(e) => setAccountPlatform(e.target.value)}>
-                  {PLATFORM_ORDER.map((platform) => (
-                    <option key={platform} value={platform}>
-                      {platformLabel(platform)}
-                    </option>
-                  ))}
-                </select>
-                <select className={INPUT} value={accountAuth} onChange={(e) => setAccountAuth(e.target.value)}>
-                  {AUTH_MODES.map((mode) => (
-                    <option key={mode} value={mode}>
-                      {mode.toUpperCase()}
-                    </option>
-                  ))}
-                </select>
-                <label className={`flex items-center gap-2 text-sm ${MUTED}`}>
-                  <input type="checkbox" checked={accountDemo} onChange={(e) => setAccountDemo(e.target.checked)} />
-                  Demo
-                </label>
-                <div className="flex flex-wrap items-center gap-2 md:col-span-5">
-                  <button className={BTN_PRIMARY} disabled={busy || !accountLabel.trim()}>
-                    Add account
-                  </button>
-                  <span className={`text-xs ${MUTED}`}>
-                    DEMO accounts work offline with the mock adapter and need no credentials.
+      <TemplatesPanel
+        templates={templates}
+        activeWorkspaceName={activeWorkspace?.name ?? scopeInfo?.workspace_name ?? null}
+        activeAccount={activeAccount}
+        loading={loading}
+        isPending={isPending}
+        error={error}
+        onClearError={() => setError(null)}
+        onCreate={createTemplate}
+        onClone={cloneTemplate}
+        onDelete={deleteTemplate}
+      />
+
+      {/* Account switcher modal (active workspace accounts) */}
+      <Modal
+        open={switchOpen}
+        onClose={() => setSwitchOpen(false)}
+        title="Switch account"
+        description="Choose the active account for this workspace. You can also change workspaces from the sidebar."
+        size="md"
+      >
+        <div className="space-y-2">
+          {scopeInfo?.accounts.length === 0 && (
+            <p className={cx('text-sm', TEXT_MUTED)}>No accounts in this workspace yet.</p>
+          )}
+          {scopeInfo?.accounts.map((account) => {
+            const active = account.id === activeAccountId;
+            const switching = isPending(`acct:switch:${account.id}`);
+            return (
+              <button
+                key={account.id}
+                type="button"
+                disabled={active || switching}
+                onClick={() => void handleSwitchFromModal(account)}
+                className={cx(
+                  'flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border p-3 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 disabled:cursor-not-allowed',
+                  active
+                    ? 'border-purple-300 bg-purple-50/70 dark:border-accent/40 dark:bg-accent/10'
+                    : 'border-slate-200 hover:border-purple-300 hover:bg-slate-50 dark:border-line/[0.14] dark:hover:border-accent/35 dark:hover:bg-surface-2',
+                )}
+              >
+                <span className="flex min-w-0 items-center gap-3">
+                  <PlatformAvatar platform={account.platform} />
+                  <span className="min-w-0">
+                    <span className="flex flex-wrap items-center gap-2">
+                      <span className={cx('truncate text-sm font-semibold', TEXT_PRIMARY)}>
+                        {account.label}
+                      </span>
+                      {active && (
+                        <span className="rounded-full border border-purple-300 bg-purple-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-purple-700 dark:border-accent/40 dark:bg-accent/20 dark:text-accent-pale">
+                          Active
+                        </span>
+                      )}
+                    </span>
+                    <span className={cx('mt-0.5 block text-xs', TEXT_MUTED)}>
+                      {platformLabel(account.platform)} · Account #{account.id}
+                    </span>
                   </span>
-                </div>
-              </form>
-            </div>
-            <div className={TABLE_WRAP}>
-              <table className={TABLE}>
-                <thead className={THEAD_ROW}>
-                  <tr>
-                    <th className={TH}>Account</th>
-                    <th className={TH}>Platform</th>
-                    <th className={TH}>Auth</th>
-                    <th className={TH}>Mode</th>
-                    <th className={TH}>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {accounts.length === 0 && (
-                    <tr>
-                      <td className={TD} colSpan={5}>
-                        <span className={MUTED}>No accounts in this workspace yet.</span>
-                      </td>
-                    </tr>
-                  )}
-                  {accounts.map((account) => {
-                    const active = account.id === activeAccountId;
-                    return (
-                      <tr key={account.id} className={active ? 'bg-indigo-50/60 dark:bg-indigo-950/30' : ROW}>
-                        <td className={TD}>
-                          <div className="flex items-center gap-2 font-medium">
-                            {account.label}
-                            {active && <span className="text-xs font-normal text-indigo-600 dark:text-indigo-300">(active)</span>}
-                          </div>
-                          <div className={`text-xs ${MUTED}`}>#{account.id}</div>
-                        </td>
-                        <td className={TD}>
-                          <PlatformBadge platform={account.platform} />
-                        </td>
-                        <td className={TD}>
-                          <span className="uppercase text-xs">{account.auth_mode}</span>
-                        </td>
-                        <td className={TD}>
-                          <DemoBadge isDemo={account.is_demo} />
-                        </td>
-                        <td className={TD}>
-                          <div className="flex flex-wrap gap-2">
-                            <button type="button" className={ACTION_BTN} onClick={() => switchAccount(account)} disabled={active || busy}>
-                              Switch to
-                            </button>
-                            {account.auth_mode !== 'mock' && (
-                              <button type="button" className={ACTION_BTN} onClick={() => updateAuthMode(account, 'mock')} disabled={busy}>
-                                Use DEMO
-                              </button>
-                            )}
-                            {account.platform !== 'whatsapp' && account.auth_mode === 'mock' && (
-                              <button type="button" className={ACTION_BTN} onClick={() => updateAuthMode(account, 'oauth')} disabled={busy}>
-                                Use OAuth
-                              </button>
-                            )}
-                            {account.platform === 'whatsapp' && account.auth_mode !== 'qr' && (
-                              <button type="button" className={ACTION_BTN} onClick={() => updateAuthMode(account, 'qr')} disabled={busy}>
-                                Use QR
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className={`${ACTION_BTN_NEUTRAL} border-red-300 text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/50`}
-                              onClick={() => deleteAccount(account)}
-                              disabled={busy}
-                            >
-                              Delete
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-      </section>
-
-      {/* Targets live in one place for every account. */}
-      <section className={`${CARD_PAD} space-y-2`}>
-        <h2 className="text-lg font-semibold">Publishing targets</h2>
-        <p className={`text-xs ${MUTED}`}>
-          Pages, profiles, channels and WhatsApp groups are managed once on the <strong>Targets</strong> page in the
-          sidebar. Targets belong to the active account and are never shared across workspaces.
-        </p>
-        {!activeAccountId && <p className={MUTED}>Switch to an account to see its targets.</p>}
-        {onOpenTargets && (
-          <button type="button" className={BTN_SECONDARY} onClick={onOpenTargets}>
-            Open Targets
-          </button>
-        )}
-      </section>
-
-      {/* Workspace templates */}
-      <section className="space-y-2">
-        <h2 className="text-lg font-semibold">Workspace templates</h2>
-        <p className={`text-xs ${MUTED}`}>
-          Snapshot products or campaigns from one account and clone independent copies into another account in this workspace.
-        </p>
-        <div className={CARD_PAD}>
-          <form onSubmit={createTemplate} className="grid grid-cols-1 gap-2 md:grid-cols-4">
-            <input
-              className={`${INPUT} md:col-span-2`}
-              placeholder="Template name"
-              value={templateName}
-              onChange={(e) => setTemplateName(e.target.value)}
-            />
-            <select className={INPUT} value={templateKind} onChange={(e) => setTemplateKind(e.target.value as 'product' | 'campaign')}>
-              <option value="product">Products</option>
-              <option value="campaign">Campaigns</option>
-            </select>
-            <button className={BTN_SECONDARY} disabled={busy || !templateName.trim() || !activeAccountId}>
-              Save snapshot
+                </span>
+                <span className="flex items-center gap-2">
+                  <AuthModeBadge mode={account.auth_mode} />
+                  <EnvironmentBadge isDemo={account.is_demo} />
+                  {switching ? (
+                    <Spinner className="h-4 w-4 text-purple-500" />
+                  ) : !active ? (
+                    <Icon name="swap" className="h-4 w-4 text-slate-400 dark:text-ink-muted" />
+                  ) : null}
+                </span>
+              </button>
+            );
+          })}
+          <div className="flex justify-end pt-2">
+            <button type="button" className={SECONDARY_BTN} onClick={() => setSwitchOpen(false)}>
+              Close
             </button>
-          </form>
-          {!activeAccountId && <p className={`mt-2 text-xs ${MUTED}`}>Switch to an account to snapshot its data.</p>}
+          </div>
         </div>
-        <div className={`${SUBPANEL} divide-y divide-slate-200 dark:divide-[#1f1f1f]`}>
-          {templates.length === 0 && <div className={`p-4 text-sm ${MUTED}`}>No templates yet.</div>}
-          {templates.map((template) => (
-            <div key={template.id} className="flex flex-wrap items-center justify-between gap-2 p-3">
-              <div>
-                <div className="font-medium">{template.name}</div>
-                <div className={`text-xs ${MUTED}`}>
-                  {template.kind === 'product' ? 'Products' : 'Campaigns'} · #{template.id}
-                </div>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <button type="button" className={ACTION_BTN} onClick={() => cloneTemplate(template)} disabled={busy || !activeAccountId}>
-                  Clone into active account
-                </button>
-                <button
-                  type="button"
-                  className={`${ACTION_BTN_NEUTRAL} border-red-300 text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/50`}
-                  onClick={() => deleteTemplate(template)}
-                  disabled={busy}
-                >
-                  Delete
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      </section>
+      </Modal>
     </div>
   );
 }

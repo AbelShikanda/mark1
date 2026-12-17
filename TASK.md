@@ -14,7 +14,7 @@
 - [x] bot/campaign_runner.py: product/group/client posting, equitable-random categories, isPosted/isNotPosted/isPending, group daily limit n, busy handling, time-blocking schedules, campaign_posts + analytics recording
 - [x] bot/login_manager.py headed Chrome/Playwright (visible window)
 - [x] Verify Python files compile (py_compile OK)
-- [x] Desktop shortcut: Marketing Bot.lnk (hidden; builds the UI and starts one server on :8000)
+- [x] Desktop shortcut: Marketing Bot.lnk (hidden; builds the UI and starts one server on :8299)
 
 ## Phase 3 — frontend (done, reworked for WhatsApp spec)
 - [x] frontend/package.json + tsconfig + vite.config.ts + tailwind.config.js + index.html
@@ -84,7 +84,7 @@
 - [ ] Deferred (not scheduled): per-link click tracking � needs an external redirector (e.g. self-hosted Cloudflare Worker, free tier); revisit when analytics core lands
 
 ## Phase 10 - Kali / Linux support
-- [ ] start.sh + .desktop launcher (builds frontend, starts server on :8000, opens browser)
+- [ ] start.sh + .desktop launcher (builds frontend, starts server on :8299, opens browser)
 - [ ] stop script (kill venv python + chromium PIDs on port flow, Linux equivalent of stop-server.ps1)
 - [ ] Linux branch in force_kill_browser_processes (pkill/pgrep on chromium PIDs whose cmdline references whatsapp_session)
 - [ ] Document/verify playwright install --with-deps chromium on Kali (apt system libraries)

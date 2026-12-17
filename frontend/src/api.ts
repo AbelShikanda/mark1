@@ -2,7 +2,7 @@
 import axios from 'axios';
 
 // Same-origin by default: the FastAPI server also serves the built UI.
-// Dev mode sets VITE_API_BASE=http://localhost:8000 in .env.development.
+// Dev mode sets VITE_API_BASE=http://localhost:8299 in .env.development.
 export const API_BASE = import.meta.env.VITE_API_BASE ?? '';
 
 export const api = axios.create({ baseURL: API_BASE });

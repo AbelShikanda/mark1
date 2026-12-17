@@ -3,6 +3,16 @@
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
+# Read API_PORT from backend\.env so the health probe targets the same port
+# run.bat and the server use (fallback 8299).
+$appPort = 8299
+$envFile = Join-Path $PSScriptRoot 'backend\.env'
+if (Test-Path $envFile) {
+    $m = Select-String -Path $envFile -Pattern '^\s*API_PORT\s*=\s*(\d+)\s*$' | Select-Object -Last 1
+    if ($m) { $appPort = [int]$m.Matches[0].Groups[1].Value }
+}
+$healthUrl = "http://127.0.0.1:$appPort/health"
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Marketing Bot'
 $form.FormBorderStyle = 'None'
@@ -68,7 +78,7 @@ $timer.Add_Tick({
     $frame += 1
     $dots.Text = '.' * (($frame % 3) + 1)
     try {
-        $r = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/health' -TimeoutSec 1
+        $r = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 1
         if ($r.status -eq 'ok') {
             $timer.Stop()
             $form.Close()

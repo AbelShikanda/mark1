@@ -497,6 +497,10 @@ class Account(AccountBase):
     session_dir: Optional[str] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
+    # Read-only connection metadata populated by _account_payload.
+    connection_state: Optional[str] = None
+    connection_message: Optional[str] = None
+    connection_updated_at: Optional[str] = None
 
 
 class AccountUpdate(BaseModel):

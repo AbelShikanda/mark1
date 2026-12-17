@@ -1,18 +1,51 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" class="dark" data-theme="midnight">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="description" content="Marketing Bot — plan, publish and monitor WhatsApp marketing campaigns from one local command centre." />
+    <meta name="theme-color" content="#080b14" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="application-name" content="Marketing Bot" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Marketing" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/icons/favicon-64.png" type="image/png" sizes="64x64" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" sizes="180x180" />
     <title>Marketing Bot Dashboard</title>
     <script>
-      // Apply the saved theme before React paints so reloads never flash light.
+      // Apply the saved theme before React paints so reloads never flash.
       (function () {
         try {
-          var saved = localStorage.getItem('theme');
-          var theme = saved === 'light' || saved === 'dark' ? saved : 'dark';
-          document.documentElement.classList.toggle('dark', theme === 'dark');
-          document.documentElement.style.colorScheme = theme;
+          var stored = localStorage.getItem('theme');
+          var legacy = { dark: 'midnight', light: 'dawn' };
+          var id = legacy[stored] || stored;
+          var modes = {
+            midnight: 'dark',
+            graphite: 'dark',
+            ocean: 'dark',
+            ember: 'dark',
+            dawn: 'light',
+          };
+          var chrome = {
+            midnight: '#080b14',
+            graphite: '#0d0f13',
+            ocean: '#040f11',
+            ember: '#110b0c',
+            dawn: '#ebe8e0',
+          };
+          if (!modes[id]) id = 'midnight';
+          if (stored !== id) localStorage.setItem('theme', id);
+          document.documentElement.dataset.theme = id;
+          document.documentElement.classList.toggle('dark', modes[id] === 'dark');
+          document.documentElement.style.colorScheme = modes[id];
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', chrome[id]);
         } catch (error) {
+          document.documentElement.dataset.theme = 'midnight';
           document.documentElement.classList.add('dark');
           document.documentElement.style.colorScheme = 'dark';
         }

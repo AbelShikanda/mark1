@@ -7,7 +7,7 @@ const TONE: Record<StatusTone, string> = {
   info: 'bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:text-blue-200',
   warning: 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-200',
   error: 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-200',
-  neutral: 'bg-slate-100 text-slate-600 dark:bg-[#161616] dark:text-[#a3a3a3]',
+  neutral: 'bg-slate-100 text-slate-600 dark:bg-surface-3 dark:text-ink-muted',
 };
 
 export function toneForStatus(status?: string | null): StatusTone {

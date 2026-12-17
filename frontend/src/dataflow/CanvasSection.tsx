@@ -10,6 +10,7 @@
 
 import { useEffect, useMemo, useRef } from 'react';
 import { DATAFLOW, DATAFLOW_CAPS } from '../ui';
+import { useTheme } from '../theme';
 import { assertMetricRegistered } from './registry';
 import { DENSITIES, type DensityKey, type DensitySpec } from './density';
 import type { LiveDbPayload } from './types';
@@ -28,13 +29,45 @@ type LayoutNode = {
   h: number;
 };
 
-const TONE_COLORS: Record<string, string> = {
-  ok: DATAFLOW.healthy,
-  warning: DATAFLOW.warning,
-  error: DATAFLOW.error,
-  info: DATAFLOW.info,
-  neutral: DATAFLOW.nodeMuted,
-};
+type DataflowPalette = Record<keyof typeof DATAFLOW, string>;
+
+let PALETTE: DataflowPalette = { ...DATAFLOW };
+
+function toneColor(tone: LayoutNode['tone'] | SatelliteNode['tone']): string {
+  switch (tone) {
+    case 'ok':
+      return PALETTE.healthy;
+    case 'warning':
+      return PALETTE.warning;
+    case 'error':
+      return PALETTE.error;
+    case 'info':
+      return PALETTE.info;
+    default:
+      return PALETTE.nodeMuted;
+  }
+}
+
+function readDataflowPalette(): DataflowPalette {
+  const style = typeof document !== 'undefined' ? getComputedStyle(document.documentElement) : null;
+  const read = (name: string, fallback: string) => style?.getPropertyValue(name).trim() || fallback;
+  return {
+    ...DATAFLOW,
+    canvasBg: read('--df-canvas-bg', DATAFLOW.canvasBg),
+    canvasGrid: read('--df-canvas-grid', DATAFLOW.canvasGrid),
+    nodeFill: read('--df-node-fill', DATAFLOW.nodeFill),
+    nodeStroke: read('--df-node-stroke', DATAFLOW.nodeStroke),
+    nodeText: read('--df-node-text', DATAFLOW.nodeText),
+    nodeMuted: read('--df-node-muted', DATAFLOW.nodeMuted),
+    edgeIdle: read('--df-edge-idle', DATAFLOW.edgeIdle),
+    edgeActive: read('--df-edge-active', DATAFLOW.edgeActive),
+    healthy: read('--df-healthy', DATAFLOW.healthy),
+    warning: read('--df-warning', DATAFLOW.warning),
+    error: read('--df-error', DATAFLOW.error),
+    info: read('--df-info', DATAFLOW.info),
+    dot: read('--df-dot', DATAFLOW.dot),
+  };
+}
 
 function toneFromStatus(status: string | undefined): LayoutNode['tone'] {
   switch (status) {
@@ -185,7 +218,7 @@ function drawDiamond(ctx: CanvasRenderingContext2D, x: number, y: number, w: num
 
 function drawGrid(ctx: CanvasRenderingContext2D, w: number, h: number) {
   ctx.save();
-  ctx.strokeStyle = DATAFLOW.canvasGrid;
+  ctx.strokeStyle = PALETTE.canvasGrid;
   ctx.lineWidth = 1;
   const step = 34;
   for (let x = -w; x < w * 2; x += step) {
@@ -204,7 +237,7 @@ function drawGrid(ctx: CanvasRenderingContext2D, w: number, h: number) {
 function drawGauge(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, fraction: number, color: string) {
   ctx.save();
   ctx.lineWidth = 3;
-  ctx.strokeStyle = '#222222';
+  ctx.strokeStyle = PALETTE.nodeStroke;
   ctx.beginPath();
   ctx.arc(x, y, r, 0, Math.PI * 2);
   ctx.stroke();
@@ -216,23 +249,23 @@ function drawGauge(ctx: CanvasRenderingContext2D, x: number, y: number, r: numbe
 }
 
 function drawNode(ctx: CanvasRenderingContext2D, node: LayoutNode, density: DensitySpec) {
-  const color = TONE_COLORS[node.tone] ?? DATAFLOW.nodeMuted;
+  const color = toneColor(node.tone);
   drawDiamond(ctx, node.x, node.y, node.w, node.h);
-  ctx.fillStyle = DATAFLOW.nodeFill;
+  ctx.fillStyle = PALETTE.nodeFill;
   ctx.fill();
-  ctx.strokeStyle = DATAFLOW.nodeStroke;
+  ctx.strokeStyle = PALETTE.nodeStroke;
   ctx.lineWidth = 1;
   ctx.stroke();
 
   drawGauge(ctx, node.x, node.y - 2, 12 * density.nodeScale, node.percent, color);
 
-  ctx.fillStyle = DATAFLOW.nodeText;
+  ctx.fillStyle = PALETTE.nodeText;
   ctx.font = `${density.fontLabel}px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
   ctx.fillText(node.label, node.x, node.y + node.h / 2 + 4, node.w + 64 * density.scale);
   if (node.sub) {
-    ctx.fillStyle = DATAFLOW.nodeMuted;
+    ctx.fillStyle = PALETTE.nodeMuted;
     ctx.font = `${density.fontSub}px ui-monospace, monospace`;
     ctx.fillText(node.sub, node.x, node.y + node.h / 2 + 4 + density.fontLabel + 3, node.w + 72 * density.scale);
   }
@@ -242,7 +275,7 @@ function drawEdge(ctx: CanvasRenderingContext2D, x1: number, y1: number, x2: num
   const active = load > 0;
   ctx.save();
   ctx.lineWidth = 1 + Math.min(2, load / 34);
-  ctx.strokeStyle = active ? DATAFLOW.edgeActive : DATAFLOW.edgeIdle;
+  ctx.strokeStyle = active ? PALETTE.edgeActive : PALETTE.edgeIdle;
   ctx.beginPath();
   ctx.moveTo(x1, y1);
   // Slight isometric bend.
@@ -254,7 +287,7 @@ function drawEdge(ctx: CanvasRenderingContext2D, x1: number, y1: number, x2: num
   const packetPhase = ((time * (0.6 + load / 40) + phaseOffset) % 1 + 1) % 1;
   const dotX = (1 - packetPhase) * (1 - packetPhase) * x1 + 2 * (1 - packetPhase) * packetPhase * mx + packetPhase * packetPhase * x2;
   const dotY = (1 - packetPhase) * (1 - packetPhase) * y1 + 2 * (1 - packetPhase) * packetPhase * my + packetPhase * packetPhase * y2;
-  ctx.fillStyle = active ? DATAFLOW.dot : DATAFLOW.edgeIdle;
+  ctx.fillStyle = active ? PALETTE.dot : PALETTE.edgeIdle;
   ctx.beginPath();
   ctx.arc(dotX, dotY, 3, 0, Math.PI * 2);
   ctx.fill();
@@ -306,6 +339,7 @@ export default function CanvasSection({
   resetSignal?: number;
 }) {
   const spec = DENSITIES[density] ?? DENSITIES.comfortable;
+  const { theme } = useTheme();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const payloadRef = useRef(payload);
@@ -354,8 +388,10 @@ export default function CanvasSection({
     if (!canvas || !wrap) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    PALETTE = readDataflowPalette();
 
     const dpr = Math.min(2, window.devicePixelRatio || 1);
+    let firstFrame = true;
 
     const resize = () => {
       const rect = wrap.getBoundingClientRect();
@@ -440,14 +476,15 @@ export default function CanvasSection({
 
     const tick = (timeMs: number) => {
       raf = window.requestAnimationFrame(tick);
-      if ((pausedRef.current || offscreen || document.visibilityState === 'hidden') && !dragRef.current) return;
+      if ((pausedRef.current || offscreen || document.visibilityState === 'hidden') && !dragRef.current && !firstFrame) return;
+      firstFrame = false;
       const nodes = effectiveNodes();
       const edges = layoutRef.current?.edges ?? [];
       const rect = wrap.getBoundingClientRect();
       const width = rect.width;
       const height = rect.height;
       ctx.clearRect(0, 0, width, height);
-      ctx.fillStyle = DATAFLOW.canvasBg;
+      ctx.fillStyle = PALETTE.canvasBg;
       ctx.fillRect(0, 0, width, height);
       drawGrid(ctx, width, height);
 
@@ -483,7 +520,7 @@ export default function CanvasSection({
       canvas.removeEventListener('pointerup', endDrag);
       canvas.removeEventListener('pointercancel', endDrag);
     };
-  }, [reducedMotion]);
+  }, [reducedMotion, theme]);
 
   return (
     <div ref={wrapRef} className="h-full w-full overflow-hidden">

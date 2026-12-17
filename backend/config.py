@@ -6,7 +6,7 @@ from pathlib import Path
 load_dotenv()
 
 API_HOST = os.getenv("API_HOST", "127.0.0.1")
-API_PORT = int(os.getenv("API_PORT", "8000"))
+API_PORT = int(os.getenv("API_PORT", "8299"))
 
 # Where the project lives (source checkout) vs. where user data lives.
 # When packaged (PyInstaller), keep the writable data outside the install

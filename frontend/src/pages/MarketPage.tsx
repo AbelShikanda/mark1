@@ -1,471 +1,755 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { api, getErrorMessage } from '../api';
-import ErrorBanner from '../components/ErrorBanner';
-import PageHeader from '../components/PageHeader';
-import { ACTION_BTN, BTN_PRIMARY, INPUT, MUTED, NOTICE_INFO, PANEL, SUBTLE } from '../ui';
+import {
+  Icon,
+  InlineBanner,
+  Skeleton,
+  SURFACE,
+  TEXT_MUTED,
+  TEXT_PRIMARY,
+  TEXT_SECONDARY,
+  cx,
+  type IconName,
+} from './accounts/ui';
+import ReportsWorkspace from './market/ReportsWorkspace';
+import SpamReviewWorkspace from './market/SpamReviewWorkspace';
+import UnclassifiedWorkspace from './market/UnclassifiedWorkspace';
+import VaultWorkspace from './market/VaultWorkspace';
+import type {
+  CampaignOption,
+  MarketTab,
+  ReportDetail,
+  ReportRow,
+  ReviewAction,
+  ReviewRow,
+  VaultRow,
+} from './market/marketShared';
 
-type ReportRow = {
-  id: number;
-  title: string;
-  period_start: string;
-  period_end: string;
-  generated_at: string;
-  trigger: string;
+type ErrorArea = 'page' | 'reports' | 'report-detail' | 'review' | 'unclassified' | 'vault';
+type MarketError = { area: ErrorArea; message: string };
+type ExportKind = 'markdown' | 'csv' | 'pdf';
+
+type Props = {
+  onOpenSettings?: () => void;
 };
 
-type ReportDetail = ReportRow & {
-  body: {
-    period: { from: string; to: string };
-    scope_campaign_id?: number | null;
-    summary: Record<string, number>;
-    intents: Record<string, number>;
-    sentiments: Record<string, number>;
-    top_keywords: Array<[string, number]>;
-    top_questions: Array<[string, number]>;
-    group_stats: Array<{ id: number; name: string; posts: number; replies: number }>;
-    product_stats: Record<string, { id: number; name: string; posts: number; replies: number }>;
-    best_hour: number | null;
-    best_weekday: string | null;
-    best_hour_replies: Record<string, number>;
-    spam: { flagged: number };
-  };
-  summary_md?: string;
-};
+const TABS: Array<{ id: MarketTab; label: string; icon: IconName }> = [
+  { id: 'reports', label: 'Reports', icon: 'fileText' },
+  { id: 'review', label: 'Spam Review', icon: 'shieldAlert' },
+  { id: 'unclassified', label: 'Unclassified', icon: 'messageQuestion' },
+  { id: 'vault', label: 'Vault', icon: 'link' },
+];
 
-type ReviewRow = {
-  id: number;
-  group_id: number | null;
-  group_name: string | null;
-  sender: string;
-  text: string;
-  captured_at: string;
-  intent: string;
-  sentiment: string;
-};
+const SUMMARY_CARD_META: Array<{
+  id: MarketTab;
+  label: string;
+  caption: string;
+  icon: IconName;
+  iconCls: string;
+  glow: string;
+  bar: string;
+}> = [
+  {
+    id: 'reports',
+    label: 'Reports',
+    caption: 'Saved market snapshots',
+    icon: 'fileText',
+    iconCls:
+      'border-purple-200 bg-purple-50 text-purple-600 dark:border-accent/30 dark:bg-accent/15 dark:text-accent-soft',
+    glow: 'bg-purple-500/10',
+    bar: 'from-accent to-accent-soft',
+  },
+  {
+    id: 'review',
+    label: 'Spam Review',
+    caption: 'Flagged messages awaiting review',
+    icon: 'shieldAlert',
+    iconCls: 'border-red-200 bg-red-50 text-red-600 dark:border-red-500/25 dark:bg-red-500/10 dark:text-red-300',
+    glow: 'bg-red-500/10',
+    bar: 'from-red-500 to-rose-400',
+  },
+  {
+    id: 'unclassified',
+    label: 'Unclassified',
+    caption: 'Messages needing an intent',
+    icon: 'messageQuestion',
+    iconCls:
+      'border-amber-200 bg-amber-50 text-amber-600 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300',
+    glow: 'bg-amber-500/10',
+    bar: 'from-amber-500 to-yellow-300',
+  },
+  {
+    id: 'vault',
+    label: 'Vault Links',
+    caption: 'Unique group invite links',
+    icon: 'link',
+    iconCls: 'border-cyan-200 bg-cyan-50 text-cyan-600 dark:border-cyan-500/25 dark:bg-cyan-500/10 dark:text-cyan-300',
+    glow: 'bg-cyan-500/10',
+    bar: 'from-cyan-500 to-sky-300',
+  },
+];
 
-type VaultRow = {
-  id: number;
-  normalized_link: string;
-  source: string;
-  group_name: string | null;
-  first_seen: string;
-  last_seen: string;
-  seen_count: number;
-};
-
-const INTENTS = [
-  'price', 'availability', 'order', 'location', 'delivery',
-  'complaint', 'compliment', 'greeting', 'other',
-] as const;
-
-const TAB = 'rounded-md border px-3 py-1.5 text-xs font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500';
-const TAB_ACTIVE = 'border-indigo-500 bg-indigo-950/40 text-indigo-300';
-const TAB_IDLE = 'border-slate-300 text-slate-600 hover:bg-slate-100 dark:border-[#2a2a2a] dark:text-[#a3a3a3] dark:hover:bg-[#161616]';
-
-function bar(label: string, value: number, max: number, tone = 'bg-indigo-500') {
-  const width = max > 0 ? Math.round((value / max) * 100) : 0;
-  return (
-    <div key={label} className="flex items-center gap-2 text-xs">
-      <span className="w-36 shrink-0 truncate text-slate-500 dark:text-[#a3a3a3]" title={label}>{label}</span>
-      <div className="h-2 flex-1 rounded bg-slate-200 dark:bg-[#222]">
-        <div className={`h-2 rounded ${tone}`} style={{ width: `${width}%` }} />
-      </div>
-      <span className="w-8 text-right font-mono">{value}</span>
-    </div>
-  );
+async function extractBlobError(err: unknown): Promise<string> {
+  const fallback = getErrorMessage(err);
+  const data = (err as { response?: { data?: unknown } })?.response?.data;
+  if (typeof Blob !== 'undefined' && data instanceof Blob) {
+    try {
+      const text = await data.text();
+      const parsed = JSON.parse(text) as { detail?: string };
+      if (parsed?.detail) return String(parsed.detail);
+    } catch {
+      // Keep the axios fallback message.
+    }
+  }
+  return fallback;
 }
 
-export default function MarketPage() {
-  const [tab, setTab] = useState<'reports' | 'review' | 'unclassified' | 'vault'>('reports');
-  const [campaigns, setCampaigns] = useState<Array<{ id: number; name: string }>>([]);
+export default function MarketPage({ onOpenSettings }: Props) {
+  const [tab, setTab] = useState<MarketTab>('reports');
+  const [campaigns, setCampaigns] = useState<CampaignOption[]>([]);
   const [reports, setReports] = useState<ReportRow[]>([]);
   const [selected, setSelected] = useState<ReportDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
   const [review, setReview] = useState<ReviewRow[]>([]);
   const [unclassified, setUnclassified] = useState<ReviewRow[]>([]);
   const [vault, setVault] = useState<VaultRow[]>([]);
-  const [days, setDays] = useState('7');
-  const [scope, setScope] = useState('all');
-  const [generating, setGenerating] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<number | null>(null);
 
-  const load = async () => {
-    setError(null);
-    try {
-      const [rep, rev, unc, vaultRes] = await Promise.all([
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [reportsRefreshing, setReportsRefreshing] = useState(false);
+  const [reviewRefreshing, setReviewRefreshing] = useState(false);
+  const [unclassifiedRefreshing, setUnclassifiedRefreshing] = useState(false);
+  const [vaultRefreshing, setVaultRefreshing] = useState(false);
+  const [exportingKey, setExportingKey] = useState<string | null>(null);
+  const [mobileReportOpen, setMobileReportOpen] = useState(false);
+
+  const [error, setError] = useState<MarketError | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimer = useRef<number | null>(null);
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  const showNotice = (message: string) => {
+    setNotice(message);
+    if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNotice(null), 4200);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadInitial = async () => {
+      setInitialLoading(true);
+      setError(null);
+      const results = await Promise.allSettled([
         api.get<ReportRow[]>('/market/reports'),
         api.get<ReviewRow[]>('/market/review?limit=100'),
         api.get<ReviewRow[]>('/market/unclassified?limit=100'),
         api.get<VaultRow[]>('/market/vault'),
       ]);
-      setReports(Array.isArray(rep.data) ? rep.data : []);
-      setReview(Array.isArray(rev.data) ? rev.data : []);
-      setUnclassified(Array.isArray(unc.data) ? unc.data : []);
-      setVault(Array.isArray(vaultRes.data) ? vaultRes.data : []);
-    } catch (err) {
-      setError(getErrorMessage(err));
-    }
-  };
+      if (cancelled) return;
 
-  useEffect(() => {
-    load();
-    api.get<Array<{ id: number; name: string }>>('/campaigns')
-      .then((res) => setCampaigns(Array.isArray(res.data) ? res.data : []))
-      .catch(() => setCampaigns([]));
+      const [rep, rev, unc, vaultRes] = results;
+      if (rep.status === 'fulfilled') setReports(Array.isArray(rep.value.data) ? rep.value.data : []);
+      if (rev.status === 'fulfilled') setReview(Array.isArray(rev.value.data) ? rev.value.data : []);
+      if (unc.status === 'fulfilled') {
+        setUnclassified(Array.isArray(unc.value.data) ? unc.value.data : []);
+      }
+      if (vaultRes.status === 'fulfilled') {
+        setVault(Array.isArray(vaultRes.value.data) ? vaultRes.value.data : []);
+      }
+      const firstFailure = results.find((result) => result.status === 'rejected');
+      if (firstFailure && firstFailure.status === 'rejected') {
+        setError({ area: 'page', message: getErrorMessage(firstFailure.reason) });
+      }
+      setInitialLoading(false);
+    };
+    void loadInitial();
+
+    api
+      .get<CampaignOption[]>('/campaigns')
+      .then((res) => {
+        if (!cancelled) setCampaigns(Array.isArray(res.data) ? res.data : []);
+      })
+      .catch(() => {
+        if (!cancelled) setCampaigns([]);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  const openReport = async (id: number) => {
-    setDetailLoading(true);
-    try {
-      const res = await api.get<ReportDetail>(`/market/reports/${id}`);
-      setSelected(res.data);
-    } catch (err) {
-      setError(getErrorMessage(err));
-    } finally {
-      setDetailLoading(false);
-    }
+  const summaryCounts = useMemo<Record<MarketTab, number>>(
+    () => ({
+      reports: reports.length,
+      review: review.length,
+      unclassified: unclassified.length,
+      vault: vault.length,
+    }),
+    [reports.length, review.length, unclassified.length, vault.length],
+  );
+
+  const reportsError = error?.area === 'reports' ? error.message : null;
+  const reportDetailError = error?.area === 'report-detail' ? error.message : null;
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const currentIndex = TABS.findIndex((item) => item.id === tab);
+    if (currentIndex < 0) return;
+    let next = currentIndex;
+    if (event.key === 'ArrowRight') next = (currentIndex + 1) % TABS.length;
+    else if (event.key === 'ArrowLeft') next = (currentIndex - 1 + TABS.length) % TABS.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = TABS.length - 1;
+    else return;
+    event.preventDefault();
+    const nextTab = TABS[next].id;
+    setTab(nextTab);
+    tabRefs.current[nextTab]?.focus();
   };
 
-  const generate = async () => {
+  const generateReport = async (days: number, campaignId: string): Promise<boolean> => {
+    if (generating) return false;
     setGenerating(true);
     setError(null);
-    setNotice(null);
     try {
       const res = await api.post<ReportDetail>('/market/reports', {
-        days: parseInt(days, 10) || 7,
-        campaign_id: scope === 'all' ? 'all' : parseInt(scope, 10),
+        days,
+        campaign_id: campaignId === 'all' ? 'all' : parseInt(campaignId, 10),
       });
-      setNotice('Report generated.');
       setSelected(res.data);
-      await load();
+      setMobileReportOpen(true);
+      setTab('reports');
+      showNotice('Report generated.');
+      try {
+        const listRes = await api.get<ReportRow[]>('/market/reports');
+        setReports(Array.isArray(listRes.data) ? listRes.data : []);
+      } catch {
+        // The new report is already open; a later refresh will reconcile the library list.
+      }
+      return true;
     } catch (err) {
-      setError(getErrorMessage(err));
+      setError({ area: 'reports', message: getErrorMessage(err) });
+      return false;
     } finally {
       setGenerating(false);
     }
   };
 
-  const removeReport = async (id: number) => {
-    if (!window.confirm('Delete this report? This cannot be undone.')) return;
+  const openReport = async (id: number) => {
+    setError(null);
+    setDetailLoading(true);
+    try {
+      const res = await api.get<ReportDetail>(`/market/reports/${id}`);
+      setSelected(res.data);
+      setMobileReportOpen(true);
+    } catch (err) {
+      setError({ area: 'reports', message: getErrorMessage(err) });
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const deleteReport = async (id: number): Promise<boolean> => {
+    setError(null);
     try {
       await api.delete(`/market/reports/${id}`);
       setReports((prev) => prev.filter((report) => report.id !== id));
-      if (selected?.id === id) setSelected(null);
-      setNotice('Report deleted.');
+      if (selected?.id === id) {
+        setSelected(null);
+        setMobileReportOpen(false);
+      }
+      showNotice('Report deleted.');
+      return true;
     } catch (err) {
-      setError(getErrorMessage(err));
+      setError({ area: 'reports', message: getErrorMessage(err) });
+      return false;
     }
   };
 
-  const download = (rid: number, kind: 'markdown' | 'csv' | 'pdf') => {
-    window.open(`/market/reports/${rid}/${kind}`, '_blank', 'noopener');
+  const exportReport = async (id: number, kind: ExportKind) => {
+    if (exportingKey) return;
+    const key = `${id}:${kind}`;
+    setExportingKey(key);
+    setError(null);
+    try {
+      const res = await api.get<Blob>(`/market/reports/${id}/${kind}`, { responseType: 'blob' });
+      const ext = kind === 'markdown' ? 'md' : kind;
+      const url = URL.createObjectURL(res.data);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `market-report-${id}.${ext}`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showNotice(`Downloaded ${ext.toUpperCase()} report.`);
+    } catch (err) {
+      const message = await extractBlobError(err);
+      setError({ area: 'report-detail', message });
+    } finally {
+      setExportingKey(null);
+    }
   };
 
-  const actOnReview = async (id: number, action: 'spam' | 'clean' | 'keep') => {
-    setBusyId(id);
+  const refreshReports = async (): Promise<boolean> => {
+    setError(null);
+    setReportsRefreshing(true);
+    try {
+      const res = await api.get<ReportRow[]>('/market/reports');
+      setReports(Array.isArray(res.data) ? res.data : []);
+      showNotice('Reports refreshed.');
+      return true;
+    } catch (err) {
+      setError({ area: 'reports', message: getErrorMessage(err) });
+      return false;
+    } finally {
+      setReportsRefreshing(false);
+    }
+  };
+
+  const refreshReview = async (): Promise<boolean> => {
+    setError(null);
+    setReviewRefreshing(true);
+    try {
+      const res = await api.get<ReviewRow[]>('/market/review?limit=100');
+      setReview(Array.isArray(res.data) ? res.data : []);
+      showNotice('Spam review queue refreshed.');
+      return true;
+    } catch (err) {
+      setError({ area: 'review', message: getErrorMessage(err) });
+      return false;
+    } finally {
+      setReviewRefreshing(false);
+    }
+  };
+
+  const refreshUnclassified = async (): Promise<boolean> => {
+    setError(null);
+    setUnclassifiedRefreshing(true);
+    try {
+      const res = await api.get<ReviewRow[]>('/market/unclassified?limit=100');
+      setUnclassified(Array.isArray(res.data) ? res.data : []);
+      showNotice('Unclassified queue refreshed.');
+      return true;
+    } catch (err) {
+      setError({ area: 'unclassified', message: getErrorMessage(err) });
+      return false;
+    } finally {
+      setUnclassifiedRefreshing(false);
+    }
+  };
+
+  const refreshVault = async (): Promise<boolean> => {
+    setError(null);
+    setVaultRefreshing(true);
+    try {
+      const res = await api.get<VaultRow[]>('/market/vault');
+      setVault(Array.isArray(res.data) ? res.data : []);
+      showNotice('Link vault refreshed.');
+      return true;
+    } catch (err) {
+      setError({ area: 'vault', message: getErrorMessage(err) });
+      return false;
+    } finally {
+      setVaultRefreshing(false);
+    }
+  };
+
+  const actOnReview = async (id: number, action: ReviewAction): Promise<boolean> => {
+    setError(null);
     try {
       await api.post(`/market/review/${id}`, { action });
       setReview((prev) => prev.filter((row) => row.id !== id));
-      setNotice(action === 'spam' ? 'Marked as spam.' : action === 'clean' ? 'Marked as clean.' : 'Kept for later.');
+      showNotice(
+        action === 'spam'
+          ? 'Marked as spam.'
+          : action === 'clean'
+            ? 'Marked as clean.'
+            : 'Kept for later.',
+      );
+      return true;
     } catch (err) {
-      setError(getErrorMessage(err));
-    } finally {
-      setBusyId(null);
+      setError({ area: 'review', message: getErrorMessage(err) });
+      return false;
     }
   };
 
-  const labelIntent = async (id: number, intent: string) => {
-    setBusyId(id);
+  const classifyMessage = async (id: number, intent: string): Promise<boolean> => {
+    setError(null);
     try {
       await api.post(`/market/classify/${id}`, { intent });
       setUnclassified((prev) => prev.filter((row) => row.id !== id));
-      setNotice(`Intent set to "${intent}".`);
+      showNotice(`Intent set to "${intent}".`);
+      return true;
     } catch (err) {
-      setError(getErrorMessage(err));
-    } finally {
-      setBusyId(null);
+      setError({ area: 'unclassified', message: getErrorMessage(err) });
+      return false;
     }
   };
 
-  const removeVaultLink = async (id: number) => {
-    if (!window.confirm('Remove this group link from the vault?')) return;
+  const deleteVaultLink = async (id: number): Promise<boolean> => {
+    setError(null);
     try {
       await api.delete(`/market/vault/${id}`);
       setVault((prev) => prev.filter((row) => row.id !== id));
+      showNotice('Saved link removed from vault.');
+      return true;
     } catch (err) {
-      setError(getErrorMessage(err));
+      setError({ area: 'vault', message: getErrorMessage(err) });
+      return false;
     }
   };
 
-  const detail = selected?.body;
-  const maxIntent = Math.max(1, ...Object.values(detail?.intents ?? {}));
-  const maxKeyword = Math.max(1, ...(detail?.top_keywords ?? []).map((item) => item[1]));
-  const maxHour = Math.max(1, ...Object.values(detail?.best_hour_replies ?? {}));
-  const bestHour = detail?.best_hour;
-  const weekday = detail?.best_weekday;
+  const clearError = () => setError(null);
 
   return (
-    <div className="space-y-4">
-      <PageHeader title="Market" description="Reports, spam review and group-link vault from captured WhatsApp messages." />
+    <div className="space-y-5 pb-10">
+      {/* Hero */}
+      <section className="relative overflow-hidden rounded-2xl border border-slate-200 bg-gradient-to-br from-white via-white to-purple-50/70 p-5 shadow-sm dark:border-line/[0.14] dark:bg-gradient-to-br dark:from-surface-3 dark:via-surface-1 dark:to-surface-2 sm:p-6">
+        <div
+          aria-hidden
+          className="pointer-events-none absolute -left-20 -top-24 h-64 w-64 rounded-full bg-accent/10 blur-3xl dark:bg-accent/20"
+        />
+        <div
+          aria-hidden
+          className="pointer-events-none absolute -bottom-28 right-1/4 h-64 w-64 rounded-full bg-cyan-400/10 blur-3xl dark:bg-cyan-500/10"
+        />
 
-      <ErrorBanner message={error} onDismiss={() => setError(null)} />
-      {notice && (
-        <div className={`flex items-start justify-between ${NOTICE_INFO}`}>
-          <span>{notice}</span>
-          <button onClick={() => setNotice(null)} className="ml-4 text-blue-600 hover:text-blue-900 dark:text-blue-300 dark:hover:text-blue-100">Dismiss</button>
+        <svg
+          aria-hidden
+          viewBox="0 0 520 220"
+          className="pointer-events-none absolute right-0 top-0 hidden h-full w-[48%] opacity-[0.55] dark:opacity-[0.65] lg:block"
+          fill="none"
+        >
+          <defs>
+            <linearGradient id="market-hero-line" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stopColor="rgb(var(--accent-rgb))" stopOpacity="0.15" />
+              <stop offset="50%" stopColor="rgb(var(--accent-soft-rgb))" stopOpacity="0.9" />
+              <stop offset="100%" stopColor="rgb(var(--accent-2-rgb))" stopOpacity="0.8" />
+            </linearGradient>
+            <linearGradient id="market-hero-fill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="rgb(var(--accent-rgb))" stopOpacity="0.28" />
+              <stop offset="100%" stopColor="rgb(var(--accent-rgb))" stopOpacity="0" />
+            </linearGradient>
+            <linearGradient id="market-hero-bar-up" x1="0" y1="1" x2="0" y2="0">
+              <stop offset="0%" stopColor="#22C55E" stopOpacity="0.35" />
+              <stop offset="100%" stopColor="rgb(var(--accent-2-rgb))" stopOpacity="0.9" />
+            </linearGradient>
+            <linearGradient id="market-hero-bar-down" x1="0" y1="1" x2="0" y2="0">
+              <stop offset="0%" stopColor="#EF4444" stopOpacity="0.25" />
+              <stop offset="100%" stopColor="#FB7185" stopOpacity="0.8" />
+            </linearGradient>
+          </defs>
+          {[40, 80, 120, 160, 200].map((y) => (
+            <line
+              key={y}
+              x1="20"
+              x2="520"
+              y1={y}
+              y2={y}
+              stroke="currentColor"
+              strokeOpacity="0.09"
+              className="text-slate-500 dark:text-slate-300"
+            />
+          ))}
+          {[80, 160, 240, 320, 400, 480].map((x) => (
+            <line
+              key={x}
+              x1={x}
+              x2={x}
+              y1="12"
+              y2="215"
+              stroke="currentColor"
+              strokeOpacity="0.06"
+              className="text-slate-500 dark:text-slate-300"
+            />
+          ))}
+          <path
+            d="M40 170 C90 150 110 125 150 138 C190 152 210 92 250 104 C292 118 315 72 355 80 C398 88 425 46 480 32 L480 215 L40 215 Z"
+            fill="url(#market-hero-fill)"
+          />
+          <path
+            d="M40 170 C90 150 110 125 150 138 C190 152 210 92 250 104 C292 118 315 72 355 80 C398 88 425 46 480 32"
+            stroke="url(#market-hero-line)"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+          />
+          {[
+            { x: 78, up: true, y: 128, h: 39 },
+            { x: 112, up: false, y: 122, h: 28 },
+            { x: 146, up: true, y: 112, h: 44 },
+            { x: 184, up: true, y: 106, h: 36 },
+            { x: 220, up: false, y: 84, h: 34 },
+            { x: 256, up: true, y: 80, h: 46 },
+            { x: 294, up: true, y: 70, h: 40 },
+            { x: 332, up: false, y: 60, h: 28 },
+            { x: 370, up: true, y: 56, h: 42 },
+            { x: 410, up: true, y: 50, h: 48 },
+            { x: 448, up: true, y: 40, h: 38 },
+          ].map((candle) => (
+            <g key={candle.x} opacity="0.75">
+              <line
+                x1={candle.x}
+                x2={candle.x}
+                y1={candle.y - 8}
+                y2={candle.y + candle.h + 8}
+                stroke={candle.up ? 'rgb(var(--accent-2-rgb))' : '#FB7185'}
+                strokeOpacity="0.5"
+                strokeWidth="1.2"
+              />
+              <rect
+                x={candle.x - 4.5}
+                y={candle.y}
+                width="9"
+                height={candle.h}
+                rx="2"
+                fill={candle.up ? 'url(#market-hero-bar-up)' : 'url(#market-hero-bar-down)'}
+                stroke={candle.up ? 'rgb(var(--accent-2-rgb))' : '#FB7185'}
+                strokeOpacity="0.5"
+              />
+            </g>
+          ))}
+          <circle cx="250" cy="104" r="4" fill="rgb(var(--accent-soft-rgb))" />
+          <circle cx="250" cy="104" r="10" stroke="rgb(var(--accent-soft-rgb))" strokeOpacity="0.35" />
+          <circle cx="480" cy="32" r="4" fill="rgb(var(--accent-2-rgb))" />
+          <circle cx="480" cy="32" r="11" stroke="rgb(var(--accent-2-rgb))" strokeOpacity="0.35" />
+        </svg>
+
+        <div className="relative max-w-2xl">
+          <div className="inline-flex items-center gap-1.5 rounded-full border border-purple-200 bg-purple-50/80 px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-purple-700 dark:border-accent/30 dark:bg-accent/10 dark:text-accent-pale">
+            <Icon name="barChart" className="h-3.5 w-3.5" />
+            Market Intelligence
+          </div>
+          <h1 className={cx('mt-3 text-2xl font-bold tracking-tight sm:text-3xl', TEXT_PRIMARY)}>
+            Market
+          </h1>
+          <p className={cx('mt-2 max-w-xl text-sm leading-relaxed sm:text-[15px]', TEXT_SECONDARY)}>
+            Reports, spam review and group-link vault from captured WhatsApp messages.
+          </p>
+          <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-500 dark:text-ink-secondary">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-1.5 w-1.5 rounded-full bg-accent-soft" aria-hidden />
+              Report snapshots
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-1.5 w-1.5 rounded-full bg-red-400" aria-hidden />
+              Moderation queues
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" aria-hidden />
+              Invite-link vault
+            </span>
+          </div>
         </div>
+      </section>
+
+      {error?.area === 'page' && (
+        <InlineBanner tone="error" message={error.message} onDismiss={clearError} />
       )}
 
-      <div className="flex gap-2 border-b border-slate-200 pb-2 dark:border-[#222]" role="tablist">
-        {(['reports', 'review', 'unclassified', 'vault'] as const).map((key) => (
-          <button
-            key={key}
-            role="tab"
-            aria-selected={tab === key}
-            onClick={() => setTab(key)}
-            className={`${TAB} ${tab === key ? TAB_ACTIVE : TAB_IDLE}`}
-          >
-            {key === 'reports' ? 'Reports' : key === 'review' ? `Spam review (${review.length})` : key === 'unclassified' ? `Unclassified (${unclassified.length})` : `Vault (${vault.length})`}
-          </button>
-        ))}
+      {/* Real summary cards */}
+      <section aria-label="Market overview" className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        {SUMMARY_CARD_META.map((card) => {
+          const active = tab === card.id;
+          return (
+            <button
+              key={card.id}
+              type="button"
+              onClick={() => setTab(card.id)}
+              aria-pressed={active}
+              aria-busy={initialLoading}
+              className={cx(
+                'group relative overflow-hidden rounded-2xl border bg-white p-4 text-left shadow-sm transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 motion-safe:hover:-translate-y-0.5 dark:bg-surface-1',
+                active
+                  ? 'border-accent/60 shadow-[0_16px_36px_-24px_rgb(var(--accent-rgb)/0.75)] dark:border-accent/60 dark:bg-surface-2'
+                  : 'border-slate-200 hover:border-slate-300 dark:border-line/[0.13] dark:hover:border-line/[0.26]',
+              )}
+            >
+              <div
+                aria-hidden
+                className={cx('pointer-events-none absolute -right-8 -top-10 h-28 w-28 rounded-full blur-2xl', card.glow)}
+              />
+              <div
+                aria-hidden
+                className={cx(
+                  'absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r transition-opacity',
+                  card.bar,
+                  active ? 'opacity-100' : 'opacity-0 group-hover:opacity-60',
+                )}
+              />
+              <div className="relative flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className={cx('text-xs font-semibold', TEXT_SECONDARY)}>{card.label}</div>
+                  {initialLoading ? (
+                    <Skeleton className="mt-2 h-8 w-16" />
+                  ) : (
+                    <div className={cx('mt-1.5 text-3xl font-bold tabular-nums tracking-tight', TEXT_PRIMARY)}>
+                      {summaryCounts[card.id].toLocaleString()}
+                    </div>
+                  )}
+                </div>
+                <span className={cx('flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border', card.iconCls)}>
+                  <Icon name={card.icon} className="h-5 w-5" />
+                </span>
+              </div>
+              <p className={cx('relative mt-2 text-[11px] leading-relaxed', TEXT_MUTED)}>
+                {initialLoading ? 'Loading latest counts…' : card.caption}
+              </p>
+              {active && !initialLoading && (
+                <span className={cx('relative mt-2 inline-flex items-center gap-1 text-[11px] font-semibold', TEXT_SECONDARY)}>
+                  Viewing
+                  <Icon name="chevronRight" className="h-3 w-3" />
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </section>
+
+      {/* Segmented tabs */}
+      <div
+        role="tablist"
+        aria-label="Market sections"
+        onKeyDown={handleTabKeyDown}
+        className={cx(SURFACE, 'flex gap-1.5 overflow-x-auto p-1.5')}
+      >
+        {TABS.map((item) => {
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              ref={(node) => {
+                tabRefs.current[item.id] = node;
+              }}
+              id={`market-tab-${item.id}`}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              aria-controls={`market-panel-${item.id}`}
+              tabIndex={active ? 0 : -1}
+              onClick={() => setTab(item.id)}
+              className={cx(
+                'inline-flex shrink-0 items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60',
+                active
+                  ? 'bg-gradient-to-r from-accent to-accent-strong text-white shadow-[0_10px_24px_-14px_rgb(var(--accent-rgb)/0.9)]'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-ink-secondary dark:hover:bg-surface-3 dark:hover:text-ink-strong',
+              )}
+            >
+              <Icon name={item.icon} className="h-4 w-4" />
+              <span>{item.label}</span>
+              {!initialLoading && (
+                <span
+                  className={cx(
+                    'rounded-full px-2 py-0.5 text-[10px] font-bold tabular-nums',
+                    active
+                      ? 'bg-white/20 text-white'
+                      : 'bg-slate-100 text-slate-600 dark:bg-surface-3 dark:text-ink-secondary',
+                  )}
+                >
+                  {summaryCounts[item.id].toLocaleString()}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
-      {tab === 'reports' && (
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
-          <div className={`${PANEL} p-4`}>
-            <h2 className="text-sm font-semibold">Reports</h2>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <select className={INPUT} value={scope} onChange={(e) => setScope(e.target.value)} aria-label="Scope">
-                <option value="all">All campaigns</option>
-                {campaigns.map((campaign) => (
-                  <option key={campaign.id} value={String(campaign.id)}>{campaign.name}</option>
-                ))}
-              </select>
-              <select className={INPUT} value={days} onChange={(e) => setDays(e.target.value)} aria-label="Period">
-                <option value="7">Last 7 days</option>
-                <option value="30">Last 30 days</option>
-                <option value="90">Last 90 days</option>
-              </select>
-              <button className={BTN_PRIMARY} disabled={generating} onClick={generate}>
-                {generating ? 'Generating…' : 'Generate report'}
-              </button>
-            </div>
-            <div className="mt-3 max-h-[68vh] space-y-2 overflow-y-auto">
-              {reports.length === 0 ? (
-                <p className={`text-sm ${MUTED}`}>No reports yet. Generate one above, or enable automatic weekly reports in Settings.</p>
-              ) : (
-                reports.map((report) => (
-                  <button
-                    key={report.id}
-                    type="button"
-                    onClick={() => openReport(report.id)}
-                    className={`block w-full rounded-md border p-2 text-left transition-colors ${
-                      selected?.id === report.id
-                        ? 'border-indigo-500 bg-indigo-950/30'
-                        : 'border-slate-200 hover:bg-slate-50 dark:border-[#222] dark:hover:bg-[#111]'
-                    }`}
-                  >
-                    <div className="truncate text-xs font-semibold text-slate-800 dark:text-[#e5e5e5]">{report.title}</div>
-                    <div className={`text-[10px] ${SUBTLE}`}>{report.generated_at} · {report.trigger}</div>
-                  </button>
-                ))
-              )}
-            </div>
-          </div>
+      {/* Workspace panels */}
+      <div
+        id={`market-panel-${tab}`}
+        role="tabpanel"
+        aria-labelledby={`market-tab-${tab}`}
+        className="min-w-0"
+      >
+        {tab === 'reports' && (
+          <ReportsWorkspace
+            reports={reports}
+            selected={selected}
+            campaigns={campaigns}
+            loading={initialLoading}
+            detailLoading={detailLoading}
+            generating={generating}
+            refreshing={reportsRefreshing}
+            exportingKey={exportingKey}
+            error={reportsError}
+            viewerError={reportDetailError}
+            onClearError={clearError}
+            onGenerate={generateReport}
+            onOpenReport={(id) => void openReport(id)}
+            onDeleteReport={deleteReport}
+            onRefreshReports={refreshReports}
+            onExport={(id, kind) => void exportReport(id, kind)}
+            onOpenSettings={onOpenSettings}
+            mobileReportOpen={mobileReportOpen}
+            onBackToLibrary={() => setMobileReportOpen(false)}
+          />
+        )}
 
-          <div className={`${PANEL} p-4`}>
-            {detailLoading ? (
-              <p className={`text-sm ${MUTED}`}>Loading report…</p>
-            ) : !selected || !detail ? (
-              <p className={`text-sm ${MUTED}`}>Select a report on the left, or generate a new one.</p>
-            ) : (
-              <div className="max-h-[78vh] space-y-4 overflow-y-auto">
-                <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200 pb-2 dark:border-[#222]">
-                  <div>
-                    <h2 className="text-sm font-semibold">{selected.title}</h2>
-                    <p className={`text-[11px] ${SUBTLE}`}>{detail.period.from} → {detail.period.to}</p>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    <button className={ACTION_BTN} onClick={() => download(selected.id, 'markdown')}>MD</button>
-                    <button className={ACTION_BTN} onClick={() => download(selected.id, 'csv')}>CSV</button>
-                    <button className={ACTION_BTN} onClick={() => download(selected.id, 'pdf')}>PDF</button>
-                    <button className="text-xs text-red-500 hover:text-red-400" onClick={() => removeReport(selected.id)}>Delete</button>
-                  </div>
-                </div>
+        {tab === 'review' && (
+          <SpamReviewWorkspace
+            rows={review}
+            loading={initialLoading}
+            refreshing={reviewRefreshing}
+            error={error?.area === 'review' ? error.message : null}
+            onClearError={clearError}
+            onAction={actOnReview}
+            onRefresh={refreshReview}
+            onNotify={showNotice}
+          />
+        )}
 
-                {((detail.summary.posts_with_capture ?? 0) === 0 || detail.summary.replies_captured === 0) && (
-                  <div className="rounded-md border border-amber-300 bg-amber-50 p-2 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
-                    No reply data captured yet. Enable <strong>Capture replies after sending</strong> on a campaign, run it, then regenerate — reply-derived sections below will fill in.
-                  </div>
-                )}
+        {tab === 'unclassified' && (
+          <UnclassifiedWorkspace
+            rows={unclassified}
+            loading={initialLoading}
+            refreshing={unclassifiedRefreshing}
+            error={error?.area === 'unclassified' ? error.message : null}
+            onClearError={clearError}
+            onClassify={classifyMessage}
+            onRefresh={refreshUnclassified}
+            onNotify={showNotice}
+          />
+        )}
 
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {[
-                    ['Posts sent', `${detail.summary.posts_sent} (${detail.summary.posts_with_capture} cap)`],
-                    ['Replies', detail.summary.replies_captured],
-                    ['Msgs / post', detail.summary.messages_per_post],
-                    ['Spam flagged', detail.summary.spam_flagged],
-                  ].map(([label, value]) => (
-                    <div key={String(label)} className="rounded-md border border-slate-200 bg-slate-50 p-2 text-center dark:border-[#222] dark:bg-[#111]">
-                      <div className={`text-[9px] uppercase tracking-wide ${SUBTLE}`}>{label}</div>
-                      <div className="text-lg font-semibold">{value}</div>
-                    </div>
-                  ))}
-                </div>
+        {tab === 'vault' && (
+          <VaultWorkspace
+            rows={vault}
+            loading={initialLoading}
+            refreshing={vaultRefreshing}
+            error={error?.area === 'vault' ? error.message : null}
+            onClearError={clearError}
+            onDelete={deleteVaultLink}
+            onRefresh={refreshVault}
+            onNotify={showNotice}
+          />
+        )}
+      </div>
 
-                <section>
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-[#a3a3a3]">Best time</h3>
-                  {bestHour === null || bestHour === undefined ? (
-                    <p className="mt-1 text-xs text-slate-500 dark:text-[#a3a3a3]">Not enough captured reply data yet — nothing to rank.</p>
-                  ) : (
-                    <>
-                      <p className="mt-1 text-xs text-slate-600 dark:text-[#a3a3a3]">
-                        Best hour of day: {bestHour}:00
-                        {weekday ? ` · best weekday: ${weekday}` : ''}
-                      </p>
-                      <div className="mt-1 space-y-1">
-                        {Object.entries(detail.best_hour_replies ?? {})
-                          .sort(([a], [b]) => Number(a) - Number(b))
-                          .map(([hour, replies]) => bar(`${hour}:00`, Number(replies), maxHour, 'bg-emerald-500'))}
-                      </div>
-                    </>
-                  )}
-                </section>
-
-                <section>
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-[#a3a3a3]">Intents</h3>
-                  <div className="mt-1 space-y-1">
-                    {Object.entries(detail.intents ?? {})
-                      .sort(([, a], [, b]) => Number(b) - Number(a))
-                      .map(([intent, count]) => bar(intent, Number(count), maxIntent))}
-                  </div>
-                </section>
-
-                <section>
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-[#a3a3a3]">Top keywords</h3>
-                  <div className="mt-1 space-y-1">
-                    {(detail.top_keywords ?? []).slice(0, 12).map(([word, count]) => bar(word, Number(count), maxKeyword, 'bg-sky-500'))}
-                  </div>
-                </section>
-
-                <section>
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-[#a3a3a3]">Groups (by replies)</h3>
-                  <table className="mt-1 w-full text-left text-[11px]">
-                    <thead>
-                      <tr className="border-b border-slate-200 text-slate-500 dark:border-[#222] dark:text-[#a3a3a3]">
-                        <th className="py-1">Group</th><th className="py-1 text-right">Posts</th><th className="py-1 text-right">Replies</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(detail.group_stats ?? []).slice(0, 15).map((stat) => (
-                        <tr key={stat.id} className="border-b border-slate-100 dark:border-[#1a1a1a]">
-                          <td className="py-1">{stat.name}</td>
-                          <td className="py-1 text-right font-mono">{stat.posts}</td>
-                          <td className="py-1 text-right font-mono">{stat.replies}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </section>
-
-                <section>
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-[#a3a3a3]">Products (by replies)</h3>
-                  <table className="mt-1 w-full text-left text-[11px]">
-                    <thead>
-                      <tr className="border-b border-slate-200 text-slate-500 dark:border-[#222] dark:text-[#a3a3a3]">
-                        <th className="py-1">Product</th><th className="py-1 text-right">Posts</th><th className="py-1 text-right">Replies</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(Object.values(detail.product_stats ?? {}) as ReportDetail['body']['product_stats'][string][])
-                        .slice(0, 15)
-                        .map((stat) => (
-                          <tr key={stat.id} className="border-b border-slate-100 dark:border-[#1a1a1a]">
-                            <td className="py-1">{stat.name}</td>
-                            <td className="py-1 text-right font-mono">{stat.posts}</td>
-                            <td className="py-1 text-right font-mono">{stat.replies}</td>
-                          </tr>
-                        ))}
-                    </tbody>
-                  </table>
-                </section>
-              </div>
-            )}
+      {/* Toast */}
+      {notice && (
+        <div className="pointer-events-none fixed inset-x-4 bottom-4 z-[70] flex justify-center sm:inset-x-auto sm:bottom-6 sm:right-6 sm:justify-end">
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-auto flex w-full max-w-sm items-start gap-2.5 rounded-xl border border-emerald-200 bg-white px-3.5 py-3 text-sm text-slate-800 shadow-[0_18px_45px_-18px_rgba(15,23,42,0.35)] dark:border-emerald-500/25 dark:bg-surface-2 dark:text-ink-strong"
+          >
+            <Icon name="checkCircle" className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-300" />
+            <span className="min-w-0 flex-1 leading-snug">{notice}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              aria-label="Dismiss notification"
+              className="rounded-lg p-0.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:text-ink-muted dark:hover:bg-surface-3 dark:hover:text-slate-200"
+            >
+              <Icon name="close" className="h-3.5 w-3.5" />
+            </button>
           </div>
         </div>
-      )}
-
-      {tab === 'review' && (
-        <section className="space-y-2">
-          {review.length === 0 ? (
-            <p className={`text-sm ${MUTED}`}>Nothing flagged. New spam/scam messages will appear here.</p>
-          ) : (
-            review.map((row) => (
-              <article key={row.id} className="rounded-md border border-red-200 bg-red-50/60 p-3 text-xs dark:border-red-900/50 dark:bg-red-950/20">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[10px] uppercase tracking-wide text-red-500 dark:text-red-400">#{row.id} · {row.group_name ?? `group ${row.group_id}`} · {row.captured_at}</span>
-                  <span className={`text-[10px] ${SUBTLE}`}>{row.sender}</span>
-                </div>
-                <p className="mt-1 whitespace-pre-wrap text-slate-700 dark:text-[#d4d4d4]">{row.text}</p>
-                <div className="mt-2 flex gap-2">
-                  <button className={`${ACTION_BTN} border-red-400 text-red-600 hover:bg-red-100 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/50`} disabled={busyId === row.id} onClick={() => actOnReview(row.id, 'spam')}>Spam</button>
-                  <button className={`${ACTION_BTN} border-emerald-400 text-emerald-600 hover:bg-emerald-50 dark:border-emerald-900 dark:text-emerald-300 dark:hover:bg-emerald-950/40`} disabled={busyId === row.id} onClick={() => actOnReview(row.id, 'clean')}>Clean</button>
-                  <button className={`${ACTION_BTN} border-slate-300 text-slate-600 hover:bg-slate-100 dark:border-[#2a2a2a] dark:text-[#a3a3a3]`} disabled={busyId === row.id} onClick={() => actOnReview(row.id, 'keep')}>Keep</button>
-                </div>
-              </article>
-            ))
-          )}
-        </section>
-      )}
-
-      {tab === 'unclassified' && (
-        <section className="space-y-2">
-          {unclassified.length === 0 ? (
-            <p className={`text-sm ${MUTED}`}>Nothing unclassified. Either capture is not yet running on any campaign, or everything classified cleanly.</p>
-          ) : (
-            unclassified.map((row) => (
-              <article key={row.id} className={`${PANEL} p-3 text-xs`}>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[10px] uppercase tracking-wide text-slate-400">#{row.id} · {row.group_name ?? `group ${row.group_id}`} · {row.captured_at}</span>
-                  <span className={`text-[10px] ${SUBTLE}`}>{row.sender}</span>
-                </div>
-                <p className="mt-1 whitespace-pre-wrap text-slate-700 dark:text-[#d4d4d4]">{row.text}</p>
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {INTENTS.map((intent) => (
-                    <button
-                      key={intent}
-                      className={`${ACTION_BTN} border-slate-300 text-slate-600 hover:bg-slate-100 dark:border-[#2a2a2a] dark:text-[#a3a3a3]`}
-                      disabled={busyId === row.id}
-                      onClick={() => labelIntent(row.id, intent)}
-                    >
-                      {intent}
-                    </button>
-                  ))}
-                </div>
-              </article>
-            ))
-          )}
-        </section>
-      )}
-
-      {tab === 'vault' && (
-        <section className="space-y-2">
-          {vault.length === 0 ? (
-            <p className={`text-sm ${MUTED}`}>No group links captured yet. Links in chats you post to are vaulted automatically.</p>
-          ) : (
-            vault.map((row) => (
-              <div key={row.id} className={`${PANEL} flex flex-wrap items-center justify-between gap-2 p-3 text-xs`}>
-                <div className="min-w-0">
-                  <a href={`https://${row.normalized_link}`} target="_blank" rel="noreferrer" className="block truncate font-mono text-[11px] text-indigo-500 hover:underline">{row.normalized_link}</a>
-                  <div className={`text-[10px] ${SUBTLE}`}>{row.group_name ?? 'unknown group'} · seen {row.seen_count}x · first {row.first_seen?.slice(0, 10)} · last {row.last_seen?.slice(0, 10)}</div>
-                </div>
-                <button className="text-[11px] text-red-500 hover:text-red-400" onClick={() => removeVaultLink(row.id)}>Remove</button>
-              </div>
-            ))
-          )}
-        </section>
       )}
     </div>
   );

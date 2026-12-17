@@ -13,10 +13,16 @@ import time
 import webbrowser
 import shutil
 import json
+import ssl
 import uuid
+import urllib.error
+import urllib.request
 from pathlib import Path
 import uvicorn
 
+import certifi
+
+from app_version import APP_VERSION
 from db_logic import init_db, log, logs, get_conn, query, execute
 from bot import reports
 from config import DB_PATH, API_HOST, API_PORT, UPLOAD_DIR, SESSION_DIR
@@ -83,7 +89,7 @@ async def lifespan(_: FastAPI):
     stop_all_bots()
 
 
-app = FastAPI(title="Marketing Bot API", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Marketing Bot API", version=APP_VERSION, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -166,9 +172,140 @@ def _frontend_dist() -> Path:
 FRONTEND_DIST = _frontend_dist()
 
 
+GITHUB_REPO = (
+    os.getenv("MARKETING_BOT_REPO", "").strip()
+    or os.getenv("GITHUB_REPOSITORY", "").strip()
+    or "AbelShikanda/mark1"
+)
+RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
+UPDATE_CACHE_SECONDS = 600
+_update_lock = threading.Lock()
+_update_cache: Dict[str, Any] = {"key": None, "at": 0.0, "payload": None}
+
+
+def _version_key(value: str) -> tuple:
+    """Compare simple semantic versions (v1.2.3 / 1.2.3+build)."""
+    text = str(value or "").strip().lower().lstrip("v")
+    text = text.split("+", 1)[0].split("-", 1)[0]
+    parts = []
+    for chunk in text.split("."):
+        digits = ""
+        for char in chunk:
+            if char.isdigit():
+                digits += char
+            else:
+                break
+        parts.append(int(digits or 0))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def _update_payload(
+    *,
+    status: str,
+    latest_version: Optional[str] = None,
+    release_name: Optional[str] = None,
+    release_url: Optional[str] = None,
+    published_at: Optional[str] = None,
+    notes: Optional[str] = None,
+    message: Optional[str] = None,
+) -> dict:
+    latest = str(latest_version).strip() if latest_version else None
+    available = bool(latest) and _version_key(latest) > _version_key(APP_VERSION)
+    return {
+        "current_version": APP_VERSION,
+        "latest_version": latest,
+        "update_available": available,
+        "release_name": release_name,
+        "release_url": release_url or RELEASES_URL,
+        "published_at": published_at,
+        "notes": (notes or "")[:12000] or None,
+        "status": status,
+        "message": message,
+        "repo": GITHUB_REPO,
+        "checked_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
+def _fetch_latest_release() -> dict:
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "MarketingBot-UpdateCheck",
+        },
+    )
+    token = os.getenv("MARKETING_BOT_GITHUB_TOKEN", "").strip() or os.getenv("GITHUB_TOKEN", "").strip()
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    # Windows Python/OpenSSL does not read the Windows certificate store here;
+    # certifi's CA bundle keeps GitHub API calls working on client machines.
+    context = ssl.create_default_context(cafile=certifi.where())
+    with urllib.request.urlopen(request, timeout=5, context=context) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("GitHub returned an unexpected response")
+    tag = str(data.get("tag_name") or "").strip()
+    if not tag:
+        raise ValueError("The latest release has no tag")
+    return _update_payload(
+        status="ok",
+        latest_version=tag,
+        release_name=data.get("name") or tag,
+        release_url=data.get("html_url") or RELEASES_URL,
+        published_at=data.get("published_at"),
+        notes=data.get("body"),
+    )
+
+
 @app.get("/version")
 def version():
-    return {"version": "0.3.0", "status": "ok"}
+    return {"version": APP_VERSION, "status": "ok", "repo": GITHUB_REPO}
+
+
+@app.get("/updates/check")
+def check_for_updates(force: bool = False):
+    """Check GitHub Releases without ever installing an update.
+
+    The dashboard uses this for its update bell and Settings card. Results are
+    cached for ten minutes so normal polling cannot exhaust the GitHub API.
+    """
+    cache_key = f"{GITHUB_REPO}:{APP_VERSION}"
+    now = time.time()
+    if not force:
+        with _update_lock:
+            cached = _update_cache.get("payload")
+            if (
+                cached
+                and _update_cache.get("key") == cache_key
+                and now - float(_update_cache.get("at") or 0) < UPDATE_CACHE_SECONDS
+            ):
+                return cached
+
+    try:
+        payload = _fetch_latest_release()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            payload = _update_payload(
+                status="no_releases",
+                message="No GitHub releases have been published yet.",
+            )
+        else:
+            payload = _update_payload(
+                status="unavailable",
+                message=f"GitHub returned HTTP {exc.code}; try again later.",
+            )
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+        payload = _update_payload(
+            status="unavailable",
+            message=f"Could not reach GitHub Releases ({exc}).",
+        )
+
+    if payload.get("status") != "unavailable":
+        with _update_lock:
+            _update_cache.update({"key": cache_key, "at": now, "payload": payload})
+    return payload
 
 
 def start_scheduler():
@@ -220,6 +357,21 @@ def _account_payload(row: dict) -> dict:
     data["platform_badge"] = caps.badge
     data["capabilities"] = caps.as_dict()
     data["is_demo"] = bool(data.get("is_demo"))
+    # Real per-account connection state (never inferred from is_demo/auth_mode).
+    conn_rows = []
+    if data.get("id") is not None:
+        conn_rows = query(
+            "SELECT state, message, updated_at FROM account_connection_state WHERE account_id = ?",
+            (data.get("id"),),
+        )
+    if conn_rows:
+        data["connection_state"] = conn_rows[0].get("state") or "unknown"
+        data["connection_message"] = conn_rows[0].get("message")
+        data["connection_updated_at"] = conn_rows[0].get("updated_at")
+    else:
+        data["connection_state"] = "unknown"
+        data["connection_message"] = None
+        data["connection_updated_at"] = None
     return data
 
 
@@ -2845,16 +2997,37 @@ if FRONTEND_DIST.is_dir():
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
+    # The desktop shortcut builds frontend/dist and loads it from this server.
+    # The catch-all is registered last so every API route above wins. It:
+    #   - rejects path traversal outside FRONTEND_DIST,
+    #   - revalidates index.html so a fresh build appears immediately,
+    #   - caches hashed /assets files aggressively,
+    #   - falls back to index.html for client-side routes.
+    _dist_root = FRONTEND_DIST.resolve()
+    _index_file = (_dist_root / "index.html").resolve()
+    _assets_root = (_dist_root / "assets").resolve()
+
     @app.get("/")
     def serve_root():
-        return FileResponse(FRONTEND_DIST / "index.html")
+        return FileResponse(_index_file, headers={"Cache-Control": "no-cache"})
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        file_path = FRONTEND_DIST / full_path
-        if file_path.is_file():
-            return FileResponse(file_path)
-        return FileResponse(FRONTEND_DIST / "index.html")
+        candidate = (_dist_root / full_path).resolve()
+        try:
+            candidate.relative_to(_dist_root)
+        except ValueError:
+            raise HTTPException(status_code=404)
+        if candidate.is_file() and candidate != _index_file:
+            headers = {}
+            if candidate.is_relative_to(_assets_root):
+                headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            elif candidate.name in {"sw.js", "manifest.webmanifest"}:
+                headers["Cache-Control"] = "no-cache"
+            if candidate.name == "sw.js":
+                headers["Service-Worker-Allowed"] = "/"
+            return FileResponse(candidate, headers=headers)
+        return FileResponse(_index_file, headers={"Cache-Control": "no-cache"})
 
 
 def set_campaign_status(cid: int, status: str) -> None:

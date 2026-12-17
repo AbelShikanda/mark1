@@ -2,18 +2,418 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  color-scheme: light;
-  background-color: #f9fafb;
+/* ── Theme tokens ──────────────────────────────────────────────────────────
+   Every theme is a complete palette. Tailwind colours resolve through these
+   variables, so the entire application switches without per-page overrides. */
+
+:root,
+html[data-theme="midnight"] {
+  --white-rgb: 248 250 252;
+
+  --slate-50-rgb: 248 250 252;
+  --slate-100-rgb: 241 245 249;
+  --slate-200-rgb: 226 232 240;
+  --slate-300-rgb: 203 213 225;
+  --slate-400-rgb: 148 163 184;
+  --slate-500-rgb: 100 116 139;
+  --slate-600-rgb: 71 85 105;
+  --slate-700-rgb: 51 65 85;
+  --slate-800-rgb: 30 41 59;
+  --slate-900-rgb: 15 23 42;
+  --slate-950-rgb: 8 11 20;
+
+  --surface-0-rgb: 8 11 20;
+  --surface-1-rgb: 13 18 32;
+  --surface-2-rgb: 17 24 42;
+  --surface-3-rgb: 21 29 49;
+
+  --ink-strong-rgb: 248 250 252;
+  --ink-secondary-rgb: 161 175 196;
+  --ink-muted-rgb: 113 128 150;
+  --ink-subtle-rgb: 92 107 130;
+
+  --accent-rgb: 124 58 237;
+  --accent-strong-rgb: 147 51 234;
+  --accent-soft-rgb: 167 139 250;
+  --accent-pale-rgb: 196 181 253;
+  --accent-2-rgb: 34 211 238;
+
+  --accent-50-rgb: 25 22 47;
+  --accent-100-rgb: 34 27 66;
+  --accent-200-rgb: 51 38 96;
+  --accent-300-rgb: 196 181 253;
+  --accent-400-rgb: 167 139 250;
+  --accent-500-rgb: 124 58 237;
+  --accent-600-rgb: 167 139 250;
+  --accent-700-rgb: 196 181 253;
+  --accent-800-rgb: 196 181 253;
+  --accent-900-rgb: 167 139 250;
+  --accent-950-rgb: 20 18 40;
+
+  --line-rgb: 148 163 184;
+  --line-strong-rgb: 43 55 78;
+
+  --sidebar-bg-rgb: 6 8 15;
+  --sidebar-panel-rgb: 13 18 32;
+  --sidebar-hover-rgb: 22 31 52;
+  --sidebar-border-rgb: 29 40 62;
+  --sidebar-text-rgb: 241 245 249;
+  --sidebar-muted-rgb: 151 164 185;
+
+  --df-canvas-bg: #080b14;
+  --df-canvas-grid: #17213a;
+  --df-node-fill: #11182a;
+  --df-node-stroke: #2a354c;
+  --df-node-text: #f8fafc;
+  --df-node-muted: #a1afc4;
+  --df-edge-idle: #26324a;
+  --df-edge-active: #506486;
+  --df-healthy: #34d399;
+  --df-warning: #fbbf24;
+  --df-error: #ef4444;
+  --df-info: #818cf8;
+  --df-dot: #a5b4fc;
 }
 
-html.dark {
+html[data-theme="graphite"] {
+  --white-rgb: 247 248 250;
+
+  --slate-50-rgb: 244 245 247;
+  --slate-100-rgb: 233 235 239;
+  --slate-200-rgb: 208 212 220;
+  --slate-300-rgb: 170 176 188;
+  --slate-400-rgb: 124 133 148;
+  --slate-500-rgb: 98 107 121;
+  --slate-600-rgb: 76 84 97;
+  --slate-700-rgb: 55 62 74;
+  --slate-800-rgb: 37 42 52;
+  --slate-900-rgb: 22 26 33;
+  --slate-950-rgb: 12 15 20;
+
+  --surface-0-rgb: 13 15 19;
+  --surface-1-rgb: 22 25 31;
+  --surface-2-rgb: 29 33 41;
+  --surface-3-rgb: 38 43 53;
+
+  --ink-strong-rgb: 247 248 250;
+  --ink-secondary-rgb: 176 184 197;
+  --ink-muted-rgb: 126 136 152;
+  --ink-subtle-rgb: 94 103 118;
+
+  --accent-rgb: 63 98 245;
+  --accent-strong-rgb: 43 78 216;
+  --accent-soft-rgb: 147 170 255;
+  --accent-pale-rgb: 196 209 255;
+  --accent-2-rgb: 45 212 191;
+
+  --accent-50-rgb: 19 27 56;
+  --accent-100-rgb: 25 37 82;
+  --accent-200-rgb: 35 54 128;
+  --accent-300-rgb: 196 209 255;
+  --accent-400-rgb: 147 170 255;
+  --accent-500-rgb: 63 98 245;
+  --accent-600-rgb: 147 170 255;
+  --accent-700-rgb: 196 209 255;
+  --accent-800-rgb: 196 209 255;
+  --accent-900-rgb: 147 170 255;
+  --accent-950-rgb: 15 21 44;
+
+  --line-rgb: 148 163 184;
+  --line-strong-rgb: 59 68 86;
+
+  --sidebar-bg-rgb: 11 13 17;
+  --sidebar-panel-rgb: 20 23 29;
+  --sidebar-hover-rgb: 31 36 46;
+  --sidebar-border-rgb: 44 51 64;
+  --sidebar-text-rgb: 241 244 248;
+  --sidebar-muted-rgb: 148 158 174;
+
+  --df-canvas-bg: #0f1115;
+  --df-canvas-grid: #232a38;
+  --df-node-fill: #1d2129;
+  --df-node-stroke: #3b4456;
+  --df-node-text: #f7f8fa;
+  --df-node-muted: #b0b8c5;
+  --df-edge-idle: #313a4a;
+  --df-edge-active: #60708c;
+  --df-healthy: #34d399;
+  --df-warning: #fbbf24;
+  --df-error: #ef4444;
+  --df-info: #93aaff;
+  --df-dot: #93c5fd;
+}
+
+html[data-theme="ocean"] {
+  --white-rgb: 242 250 248;
+
+  --slate-50-rgb: 240 249 247;
+  --slate-100-rgb: 219 239 236;
+  --slate-200-rgb: 184 219 214;
+  --slate-300-rgb: 140 185 180;
+  --slate-400-rgb: 102 148 143;
+  --slate-500-rgb: 79 122 118;
+  --slate-600-rgb: 60 98 96;
+  --slate-700-rgb: 42 72 70;
+  --slate-800-rgb: 27 50 50;
+  --slate-900-rgb: 15 32 33;
+  --slate-950-rgb: 7 18 19;
+
+  --surface-0-rgb: 4 15 17;
+  --surface-1-rgb: 8 23 26;
+  --surface-2-rgb: 11 31 35;
+  --surface-3-rgb: 16 42 47;
+
+  --ink-strong-rgb: 240 250 248;
+  --ink-secondary-rgb: 134 169 166;
+  --ink-muted-rgb: 90 132 129;
+  --ink-subtle-rgb: 73 111 109;
+
+  --accent-rgb: 10 115 113;
+  --accent-strong-rgb: 8 94 94;
+  --accent-soft-rgb: 94 234 212;
+  --accent-pale-rgb: 153 246 228;
+  --accent-2-rgb: 56 189 248;
+
+  --accent-50-rgb: 8 37 38;
+  --accent-100-rgb: 10 48 49;
+  --accent-200-rgb: 14 70 71;
+  --accent-300-rgb: 153 246 228;
+  --accent-400-rgb: 94 234 212;
+  --accent-500-rgb: 14 148 144;
+  --accent-600-rgb: 94 234 212;
+  --accent-700-rgb: 153 246 228;
+  --accent-800-rgb: 153 246 228;
+  --accent-900-rgb: 94 234 212;
+  --accent-950-rgb: 7 31 32;
+
+  --line-rgb: 132 170 166;
+  --line-strong-rgb: 32 68 68;
+
+  --sidebar-bg-rgb: 3 12 14;
+  --sidebar-panel-rgb: 8 23 26;
+  --sidebar-hover-rgb: 14 37 41;
+  --sidebar-border-rgb: 22 53 56;
+  --sidebar-text-rgb: 234 248 245;
+  --sidebar-muted-rgb: 128 164 160;
+
+  --df-canvas-bg: #040f11;
+  --df-canvas-grid: #0f2a2d;
+  --df-node-fill: #0b1f23;
+  --df-node-stroke: #1c4245;
+  --df-node-text: #eaf8f6;
+  --df-node-muted: #86a9a6;
+  --df-edge-idle: #153437;
+  --df-edge-active: #2b6a6b;
+  --df-healthy: #34d399;
+  --df-warning: #fbbf24;
+  --df-error: #ef4444;
+  --df-info: #2dd4bf;
+  --df-dot: #5eead4;
+}
+
+html[data-theme="ember"] {
+  --white-rgb: 250 246 240;
+
+  --slate-50-rgb: 250 245 239;
+  --slate-100-rgb: 243 233 223;
+  --slate-200-rgb: 226 209 193;
+  --slate-300-rgb: 193 168 148;
+  --slate-400-rgb: 151 124 103;
+  --slate-500-rgb: 122 96 78;
+  --slate-600-rgb: 95 74 61;
+  --slate-700-rgb: 73 56 46;
+  --slate-800-rgb: 51 39 33;
+  --slate-900-rgb: 31 24 21;
+  --slate-950-rgb: 19 14 12;
+
+  --surface-0-rgb: 17 11 12;
+  --surface-1-rgb: 26 17 19;
+  --surface-2-rgb: 34 22 25;
+  --surface-3-rgb: 44 29 33;
+
+  --ink-strong-rgb: 253 246 236;
+  --ink-secondary-rgb: 196 167 149;
+  --ink-muted-rgb: 148 117 100;
+  --ink-subtle-rgb: 116 89 76;
+
+  --accent-rgb: 194 65 12;
+  --accent-strong-rgb: 154 52 18;
+  --accent-soft-rgb: 251 146 60;
+  --accent-pale-rgb: 253 186 116;
+  --accent-2-rgb: 251 113 133;
+
+  --accent-50-rgb: 45 20 14;
+  --accent-100-rgb: 59 27 18;
+  --accent-200-rgb: 88 40 24;
+  --accent-300-rgb: 253 186 116;
+  --accent-400-rgb: 251 146 60;
+  --accent-500-rgb: 217 119 6;
+  --accent-600-rgb: 251 146 60;
+  --accent-700-rgb: 253 186 116;
+  --accent-800-rgb: 253 186 116;
+  --accent-900-rgb: 251 146 60;
+  --accent-950-rgb: 31 15 12;
+
+  --line-rgb: 180 160 145;
+  --line-strong-rgb: 78 54 47;
+
+  --sidebar-bg-rgb: 15 10 10;
+  --sidebar-panel-rgb: 26 17 19;
+  --sidebar-hover-rgb: 45 28 31;
+  --sidebar-border-rgb: 64 42 43;
+  --sidebar-text-rgb: 250 241 231;
+  --sidebar-muted-rgb: 176 147 131;
+
+  --df-canvas-bg: #110b0c;
+  --df-canvas-grid: #33201f;
+  --df-node-fill: #221619;
+  --df-node-stroke: #4d3134;
+  --df-node-text: #fdf6ec;
+  --df-node-muted: #c4a795;
+  --df-edge-idle: #432c2e;
+  --df-edge-active: #7a4e47;
+  --df-healthy: #34d399;
+  --df-warning: #fbbf24;
+  --df-error: #ef4444;
+  --df-info: #fb923c;
+  --df-dot: #fdba74;
+}
+
+html[data-theme="dawn"] {
+  --white-rgb: 248 245 238;
+
+  --slate-50-rgb: 244 241 235;
+  --slate-100-rgb: 234 230 222;
+  --slate-200-rgb: 214 209 199;
+  --slate-300-rgb: 184 180 171;
+  --slate-400-rgb: 139 139 136;
+  --slate-500-rgb: 105 107 109;
+  --slate-600-rgb: 82 85 89;
+  --slate-700-rgb: 62 66 72;
+  --slate-800-rgb: 45 49 55;
+  --slate-900-rgb: 32 35 41;
+  --slate-950-rgb: 21 23 28;
+
+  --surface-0-rgb: 235 232 224;
+  --surface-1-rgb: 241 238 231;
+  --surface-2-rgb: 228 224 215;
+  --surface-3-rgb: 218 213 203;
+
+  --ink-strong-rgb: 35 39 46;
+  --ink-secondary-rgb: 74 79 89;
+  --ink-muted-rgb: 113 116 124;
+  --ink-subtle-rgb: 142 140 133;
+
+  --accent-rgb: 110 88 184;
+  --accent-strong-rgb: 92 71 160;
+  --accent-soft-rgb: 142 124 206;
+  --accent-pale-rgb: 193 182 226;
+  --accent-2-rgb: 84 150 148;
+
+  --accent-50-rgb: 243 240 250;
+  --accent-100-rgb: 231 225 244;
+  --accent-200-rgb: 211 199 236;
+  --accent-300-rgb: 186 168 223;
+  --accent-400-rgb: 157 135 206;
+  --accent-500-rgb: 128 105 186;
+  --accent-600-rgb: 108 86 166;
+  --accent-700-rgb: 88 69 138;
+  --accent-800-rgb: 70 55 111;
+  --accent-900-rgb: 52 41 83;
+  --accent-950-rgb: 32 25 52;
+
+  --line-rgb: 148 144 134;
+  --line-strong-rgb: 206 201 192;
+
+  --sidebar-bg-rgb: 39 43 51;
+  --sidebar-panel-rgb: 48 53 62;
+  --sidebar-hover-rgb: 63 69 80;
+  --sidebar-border-rgb: 64 70 82;
+  --sidebar-text-rgb: 241 238 230;
+  --sidebar-muted-rgb: 176 174 166;
+
+  --df-canvas-bg: #edeae2;
+  --df-canvas-grid: #d8d2c6;
+  --df-node-fill: #f8f5ee;
+  --df-node-stroke: #cec7ba;
+  --df-node-text: #23272e;
+  --df-node-muted: #6f727a;
+  --df-edge-idle: #c9c2b5;
+  --df-edge-active: #a79c87;
+  --df-healthy: #2f9e76;
+  --df-warning: #c58a1a;
+  --df-error: #c24b4b;
+  --df-info: #6e58b8;
+  --df-dot: #8c79c7;
+}
+
+:root {
   color-scheme: dark;
-  background-color: #000000;
+  background-color: rgb(var(--surface-0-rgb));
+}
+
+html[data-theme="dawn"] {
+  color-scheme: light;
+}
+
+html,
+body,
+#root {
+  height: 100%;
 }
 
 body {
   margin: 0;
   min-height: 100vh;
+  overflow: hidden;
+  background-color: rgb(var(--surface-0-rgb));
+  color: rgb(var(--ink-strong-rgb));
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--line-strong-rgb)) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: rgb(var(--line-strong-rgb));
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--line-rgb));
+  background-clip: content-box;
+}
+
+@keyframes acct-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes acct-modal-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes acct-menu-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.acct-fade-in { animation: acct-fade-in 160ms ease-out both; }
+.acct-modal-in { animation: acct-modal-in 200ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+.acct-menu-in { animation: acct-menu-in 140ms ease-out both; }
+
+@media (prefers-reduced-motion: reduce) {
+  .acct-fade-in, .acct-modal-in, .acct-menu-in { animation: none !important; }
+  *, *::before, *::after { scroll-behavior: auto !important; }
 }

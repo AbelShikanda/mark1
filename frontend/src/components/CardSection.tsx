@@ -13,7 +13,7 @@ export default function CardSection({
 }) {
   return (
     <section className={CARD_PAD}>
-      <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-700 dark:text-[#f5f5f5]">{title}</h2>
+      <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-700 dark:text-ink-strong">{title}</h2>
       {description && <p className={`mt-1 text-xs ${MUTED}`}>{description}</p>}
       <div className="mt-3">{children}</div>
     </section>
