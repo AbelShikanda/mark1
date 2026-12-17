@@ -1,7 +1,7 @@
 {
   "name": "marketing-bot",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Local WhatsApp marketing automation dashboard (FastAPI + React).",
   "scripts": {
     "release": "semantic-release",
