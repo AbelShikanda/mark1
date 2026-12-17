@@ -6,6 +6,21 @@ FastAPI backend that also serves the React + TypeScript dashboard from the same 
 ## Stack
 - **Backend:** Python 3.12+, FastAPI, Playwright (headed Chromium), pydantic, SQLite, python-dotenv
 - **Frontend:** React, TypeScript, Vite, Tailwind CSS, axios
+- **Clients & release automation:** installable PWA (web manifest + service worker), hidden Windows launcher and desktop shortcut, manual update checks, semantic-release + GitHub Actions
+
+## Product tour & screenshots
+
+[![Marketing Bot Overview in the Midnight theme](site/screenshots/overview-dark.png)](https://abelshikanda.github.io/mark1/)
+
+**[Open the Marketing Bot product tour →](https://abelshikanda.github.io/mark1/)**
+
+The GitHub Pages site is a static product tour for clients, not a hosted copy of
+the dashboard. The real app runs on your computer because it needs Python, SQLite
+and the Playwright-managed WhatsApp browser session. Pages shows sanitized
+screenshots rendered from the real interface with illustrative sample workspace
+data, a client walkthrough, install/update notes and the latest GitHub Release.
+The Pages workflow rebuilds the screenshots and redeploys the site on pushes
+to `main`.
 
 ## Run it (what the end user sees)
 
@@ -18,7 +33,7 @@ run.bat
 That is the single production-style runtime:
 
 1. builds the current frontend into `frontend/dist`
-2. starts FastAPI on `http://127.0.0.1:8000`
+2. starts FastAPI on `http://127.0.0.1:8299`
 3. serves the API, the dashboard and uploaded media from that one origin
 4. opens the browser
 
@@ -37,6 +52,46 @@ To stop the app, either:
 Launcher activity goes to `run.log`; the server's own output goes to `backend.log`
 (both are ignored by git).
 
+**Default landing page:** the dashboard now opens on **Overview**, a live command
+centre built only from the backend's real `/live/db`, `/analytics`, `/products`,
+`/targets`, `/campaigns`, `/schedules`, `/clients`, `/feedback`, `/logs` and
+`/version` responses. It shows the active or latest run, workspace/connection/version
+pills, counts taken from those endpoints, upcoming schedules, newest run events and
+items that need attention. Sidebar navigation updates a hash (`/#live`,
+`/#campaigns`, `/#settings`, …), so refreshes and PWA shortcuts land on the same
+page. If an endpoint is unreachable, the affected section says so instead of showing
+placeholder numbers.
+
+## Install as an app (PWA & desktop shortcut)
+
+- **In-app install prompt:** while the app is not already running in standalone mode,
+  the sidebar has an **Install app** button and **Overview → Install app** / **Settings
+  → Install as an app** show platform-specific guidance. Chromium browsers trigger
+  their native install prompt; iOS/iPadOS users are told to use Share → Add to Home
+  Screen.
+- **What you get:** an installed Marketing Bot window with its own taskbar/desktop
+  entry, mobile-friendly layout, responsive mobile drawer and the selected theme.
+  The manifest (`frontend/public/manifest.webmanifest`) declares standalone display,
+  icons and shortcuts to Overview, Live, Campaigns and Schedules.
+- **Windows desktop shortcut without the browser prompt:** run:
+
+  ```bat
+  create-desktop-shortcut.bat
+  ```
+
+  This calls `scripts/create-desktop-shortcut.ps1` and creates (or refreshes) a
+  **Marketing Bot** shortcut on the current user's Desktop. It points at
+  `launch-hidden.vbs` via `wscript.exe`, so the server starts without a console
+  window and repeated clicks reuse the running server. The install card keeps
+  offering setup until the app is installed on that device; nothing is installed
+  silently.
+- **Service worker behaviour:** `frontend/public/sw.js` pre-caches only the static
+  app shell, icons and built assets. API responses, uploads, SQLite data and WhatsApp
+  session files are never cached; cross-origin requests bypass it. Vite stamps each
+  build into the worker so a fresh shell is detected, but a waiting worker only
+  activates when the user chooses **Reload to update** in the in-app toast. Dismissing
+  it (**Later**) leaves the current page and any running work alone.
+
 ## Development (optional)
 
 The shortcut **never** uses the dev server — it always shows the built app.
@@ -45,14 +100,14 @@ For hot-reload work, start the two dev processes manually:
 ```bash
 # terminal 1
 cd backend
-.\venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
+.\venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8299
 
 # terminal 2
 cd frontend
 npm run dev
 ```
 
-Dev uses `frontend/.env.development` (`VITE_API_BASE=http://localhost:8000`) and opens
+Dev uses `frontend/.env.development` (`VITE_API_BASE=http://localhost:8299`) and opens
 `http://localhost:5173`. Production builds are same-origin and need no API base.
 
 ## First-time setup
@@ -67,6 +122,10 @@ playwright install chromium
 
 cd ..\frontend
 npm install
+
+# optional: root release tooling (semantic-release) and dry-run helper
+cd ..
+npm ci
 ```
 
 ## Workspaces, accounts and targets
@@ -192,15 +251,72 @@ automatically at startup, so products deleted in the UI stay deleted.
   the next free slot; a manual early run keeps the scheduled slot. Cancel works while a
   run is in progress.
 
+## Manual update checks
+
+Update notifications are deliberately manual-only: nothing downloads, installs or
+restarts automatically.
+
+- **Version source:** `backend/VERSION` is read by `backend/app_version.py` and used
+  by FastAPI, `/version` and `/updates/check`. The current release baseline is
+  `0.1.0`, kept in sync with the root and frontend packages.
+- **Backend check:** `GET /updates/check` asks GitHub Releases for the latest
+  published release of `AbelShikanda/mark1`, compares semantic versions and caches
+  the answer for 10 minutes. The response includes `current_version`,
+  `latest_version`, `update_available`, `release_name`, `release_url`,
+  `published_at`, `notes`, `checked_at` and a `status` of `ok`, `no_releases` or
+  `unavailable`. Set `MARKETING_BOT_GITHUB_TOKEN` (or `GITHUB_TOKEN`) to raise GitHub
+  API rate limits; only release metadata is requested and no workspace data is sent.
+- **Where clients see it:** the **bell** in the sidebar checks `/updates/check` and
+  shows a dot when a newer release exists, with a summary, release notes and a
+  **View release** link. **Settings → App updates** shows the running and latest
+  versions, release notes, a manual **Check now** button and the same link. A new
+  release is a notice, never an automatic upgrade — open the release and update when
+  you choose to.
+
+## Release automation & GitHub Pages workflows
+
+- **Semantic Release:** `.releaserc.json` configures semantic-release with
+  commit-analyzer, release-notes-generator, changelog, exec, git and github plugins.
+  `.github/workflows/release.yml` runs `npm run release` on pushes to `main` (and
+  `workflow_dispatch`). It needs Node 20.8.1+ (CI uses Node 22), the root
+  `package-lock.json`, and `GITHUB_TOKEN` with `contents`/`issues`/`pull-requests`
+  write permission. Write conventional commits (`feat:`, `fix:`, `perf:`,
+  `BREAKING CHANGE:`) so a release is proposed. During prepare,
+  `scripts/sync-version.mjs <version>` updates `package.json`, `package-lock.json`,
+  `frontend/package.json`, `frontend/package-lock.json` and `backend/VERSION`;
+  semantic-release then updates `CHANGELOG.md`, commits the release, tags
+  `v<version>` and publishes the GitHub Release. If `main` is protected, allow the
+  Actions bot to push the release commit or supply a suitable token. The release
+  commit carries `[skip ci]` so it does not trigger another release.
+- **GitHub Pages:** `.github/workflows/pages.yml` runs on pushes to `main` and on
+  `workflow_dispatch`. It builds `frontend/`, installs Playwright Chromium from
+  `scripts/requirements-showcase.txt`, serves `frontend/dist` locally and runs
+  `scripts/capture_showcase.py` to regenerate `site/screenshots/` from mocked API
+  fixtures (so published images never contain real groups, clients, messages or
+  totals). It then uploads `site/` with `actions/upload-pages-artifact` and deploys
+  with `actions/deploy-pages`. In the repository settings, set **Pages → Build and
+  deployment → Source** to **GitHub Actions**. The showcase is a static site in
+  `site/`: update the tour copy there when features change.
+- **Local showcase check:** use the same capture script after a frontend build:
+
+  ```powershell
+  backend\venv\Scripts\python.exe -m http.server 4173 --bind 127.0.0.1 --directory frontend\dist
+  # in another terminal
+  backend\venv\Scripts\python.exe scripts\capture_showcase.py --base-url http://127.0.0.1:4173 --out site\screenshots
+  ```
+
+  Pages tour: <https://abelshikanda.github.io/mark1/>
+
 ## API
 
-`http://127.0.0.1:8000/docs` while the server is running.
+`http://127.0.0.1:8299/docs` while the server is running.
 
 Core routes: `/health`, `/version`, `/scope`, `/workspaces`, `/accounts`,
 `/workspace-templates`, `/products`, `/targets`, `/target-collections`, `/clients`,
 `/group-batches` (legacy alias for target collections), `/campaigns`, `/schedules`,
 `/analytics`, `/logs`, `/upload` (+ `/uploads/*`), `/admin/seed-groups`
-(+ `/admin/seed-groups/upload`), `/admin/seed-products`.
+(+ `/admin/seed-groups/upload`), `/admin/seed-products`, `/updates/check`,
+`/live/db` and `/live/connection`.
 
 Legacy routes `/groups`, `/group-batches` and `/platform-targets` remain available
 for compatibility and write to the canonical target tables.
