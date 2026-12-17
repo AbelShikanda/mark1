@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import random
 import time
+from pathlib import Path
 from typing import List, Optional
 
 from playwright.sync_api import sync_playwright
